@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type VpnConnection, type VpnDeskView, type VpnPortal, type VpnWorkbench as Store } from "../../lib/tauri";
 
@@ -33,6 +33,9 @@ const busy = ref(false);
 const saving = ref(false);
 const error = ref("");
 const message = ref("");
+const saveNotice = ref("");
+const portalNameInput = useTemplateRef<HTMLInputElement>("portalNameInput");
+const portalList = useTemplateRef<HTMLDivElement>("portalList");
 const askAccount = ref(false);
 const pending = ref<{ portal: VpnPortal; sessionId: number; accountId: string | null } | null>(null);
 let disposed = false;
@@ -86,6 +89,7 @@ function targetLabel(portal: VpnPortal) {
 function resetFeedback() {
   error.value = "";
   message.value = "";
+  saveNotice.value = "";
   askAccount.value = false;
 }
 function syncSelection(preferred = selectedId.value) {
@@ -160,7 +164,7 @@ function addConnection() {
   draft.value.connections.push({ id, client: "atrust", label: "", gateway: "" });
   editConnectionId.value = id;
 }
-function addPortal() {
+async function addPortal() {
   if (!draft.value) return;
   const id = crypto.randomUUID();
   draft.value.portals.push({
@@ -168,6 +172,8 @@ function addPortal() {
     account_ids: [], default_account_id: null, ask_each_time: false, auto_submit: false,
   });
   editPortal(id);
+  await nextTick();
+  portalNameInput.value?.focus();
 }
 function removePortal() {
   if (!draft.value) return;
@@ -225,8 +231,11 @@ async function save() {
     view.value.workbench = workbench;
     syncSelection(editPortalId.value);
     closeSettings();
+    saveNotice.value = "VPN 设置已保存。";
+    await nextTick();
+    portalList.value?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
   } catch (err) {
-    error.value = String(err);
+    error.value = `保存 VPN 设置失败：${String(err)}`;
   } finally {
     saving.value = false;
   }
@@ -328,14 +337,16 @@ async function cancel() {
       </div>
 
       <template v-else-if="draft">
-        <div class="vpn-settings-bar">
-          <div class="vpn-tabs" aria-label="设置分类">
-            <button type="button" :aria-pressed="settingsTab === 'portals'" :disabled="saving" @click="settingsTab = 'portals'">访问入口 <span>{{ draft.portals.length }}</span></button>
-            <button type="button" :aria-pressed="settingsTab === 'connections'" :disabled="saving" @click="settingsTab = 'connections'">VPN 连接 <span>{{ draft.connections.length }}</span></button>
+        <div class="vpn-settings-toolbar">
+          <div class="vpn-settings-bar">
+            <div class="vpn-tabs" aria-label="设置分类">
+              <button type="button" :aria-pressed="settingsTab === 'portals'" :disabled="saving" @click="settingsTab = 'portals'">访问入口 <span>{{ draft.portals.length }}</span></button>
+              <button type="button" :aria-pressed="settingsTab === 'connections'" :disabled="saving" @click="settingsTab = 'connections'">VPN 连接 <span>{{ draft.connections.length }}</span></button>
+            </div>
+            <button class="btn primary vpn-button" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '正在保存…' : '保存并返回' }}</button>
           </div>
-          <button class="btn primary vpn-button" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '正在保存…' : '保存设置' }}</button>
+          <p v-if="error" class="vpn-notice vpn-warning" role="alert">{{ error }}</p>
         </div>
-        <p v-if="error" class="vpn-notice vpn-warning" role="alert">{{ error }}</p>
         <fieldset class="vpn-editor" :disabled="saving">
           <div class="vpn-grid vpn-grid-settings">
             <section v-if="settingsTab === 'portals'" class="vpn-panel" aria-label="访问入口列表">
@@ -362,7 +373,7 @@ async function cancel() {
             <section v-if="settingsTab === 'portals' && editingPortal" class="vpn-panel">
               <header class="vpn-panel-head"><h2>编辑入口</h2><button class="btn danger vpn-button" type="button" @click="removePortal">移除入口</button></header>
               <div class="vpn-form">
-                <label class="vpn-field">入口名称<input v-model="editingPortal.name" placeholder="例如：公司 ERP" /></label>
+                <label class="vpn-field">入口名称<input ref="portalNameInput" v-model="editingPortal.name" placeholder="例如：公司 ERP" /></label>
                 <div class="vpn-form-row">
                   <label class="vpn-field">目标类型<select v-model="editingPortal.target_kind"><option value="url">网页</option><option value="app">本机应用</option></select></label>
                   <label class="vpn-field">{{ editingPortal.target_kind === 'url' ? '目标网址' : '应用名称' }}<input v-model="editingPortal.target" :placeholder="editingPortal.target_kind === 'url' ? 'https://erp.example.com' : '例如：远程桌面'" /></label>
@@ -414,10 +425,11 @@ async function cancel() {
 
       <template v-else>
         <p v-if="!view.windows" class="vpn-notice">此平台可以管理 VPN 设置，暂不支持唤起客户端。</p>
+        <p v-if="saveNotice" class="vpn-notice vpn-success" role="status">{{ saveNotice }}</p>
         <div class="vpn-grid">
           <section class="vpn-panel" aria-label="访问入口">
             <header class="vpn-panel-head"><h2>访问入口</h2><span class="vpn-muted">{{ view.workbench.portals.length }} 个入口</span></header>
-            <div v-if="view.workbench.portals.length" class="vpn-list">
+            <div v-if="view.workbench.portals.length" ref="portalList" class="vpn-list">
               <button v-for="portal in view.workbench.portals" :key="portal.id" type="button" class="vpn-row" :aria-pressed="portal.id === selectedId" :disabled="busy" @click="selectPortal(portal.id)">
                 <span class="vpn-tile" :class="{ 'vpn-tile-app': portal.target_kind === 'app' }"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[portal.target_kind === 'url' ? 'web' : 'app']" /></svg></span>
                 <span class="vpn-row-text"><strong>{{ portal.name }}</strong><small>{{ clientLabel(connectionFor(portal)?.client) }} · {{ targetLabel(portal) }}</small></span>
@@ -534,7 +546,17 @@ async function cancel() {
 .vpn-step-done span { color: #176743; background: #e8f7ee !important; }
 .vpn-actions, .vpn-tabs { display: flex; gap: 7px; flex-wrap: wrap; }
 .vpn-empty { display: grid; justify-items: start; gap: 8px; padding: 18px; }
-.vpn-settings-bar { margin-bottom: 12px; }
+.vpn-settings-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 0;
+  background: var(--bg);
+}
+.vpn-field input { scroll-margin-top: 112px; }
 .vpn-tabs button { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 6px 10px; }
 .vpn-tabs button[aria-pressed="true"] { background: #eeecff; border-color: #dedbff; color: #5149c9; }
 .vpn-tabs span { margin-left: 3px; font-size: 11px; }
