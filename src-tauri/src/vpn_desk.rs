@@ -824,12 +824,16 @@ mod runtime {
             UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ValuePatternId,
         };
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY,
         };
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-            SetForegroundWindow, ShowWindow, SW_RESTORE,
+            EnumChildWindows, EnumWindows, GetClientRect, GetSystemMetrics, GetWindowTextW,
+            GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
+            SW_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
         };
 
         pub(super) fn fill_login(
@@ -841,6 +845,9 @@ mod runtime {
             if username.is_empty() && password.is_empty() {
                 return Err("账号和密码都为空".into());
             }
+            if username.is_empty() {
+                return Err("VPN 账号缺少用户名".into());
+            }
             let target = wait_for_window(program, Duration::from_secs(12))?;
             unsafe {
                 let _ = ShowWindow(target, SW_RESTORE);
@@ -849,15 +856,157 @@ mod runtime {
             // aTrust/EasyConnect 登录页是 WebView，窗口出来后控件还要再等一会。
             std::thread::sleep(Duration::from_secs(2));
 
-            // COM UI Automation for edit fields; fall back to typed input if needed.
+            // Chromium 内嵌页通常没有可用的 UIA 编辑框，优先走坐标点击。
+            if has_chrome_render_child(target) {
+                return chromium_fill(target, gateway, username, password);
+            }
+
             let filled = unsafe { try_uia_fill(target, gateway, username, password) };
             match filled {
                 Ok(result) => Ok(result),
-                Err(_) => {
-                    type_credentials(username, password)?;
-                    Ok(AutofillResult::FilledOnly)
+                Err(_) => chromium_fill(target, gateway, username, password),
+            }
+        }
+
+        fn has_chrome_render_child(parent: HWND) -> bool {
+            struct State {
+                found: bool,
+            }
+            unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let state = &mut *(lparam.0 as *mut State);
+                let mut buf = [0u16; 256];
+                let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf);
+                if len > 0 {
+                    let class = String::from_utf16_lossy(&buf[..len as usize]);
+                    if class.contains("Chrome_RenderWidgetHostHWND") {
+                        state.found = true;
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+            let mut state = State { found: false };
+            unsafe {
+                let _ = EnumChildWindows(parent, Some(proc), LPARAM(&mut state as *mut _ as isize));
+            }
+            state.found
+        }
+
+        fn chromium_fill(
+            hwnd: HWND,
+            gateway: &str,
+            username: &str,
+            password: &str,
+        ) -> Result<AutofillResult, String> {
+            // aTrust 登录页在 Chromium 里，UIA 读不到控件。实测用坐标点账号框，再 Tab 到密码。
+            if !gateway.is_empty() {
+                click_client_ratio(hwnd, 0.50, 0.37)?;
+                std::thread::sleep(Duration::from_millis(150));
+                tap_vk_with_mod(0x41, 0x11)?; // Ctrl+A
+                std::thread::sleep(Duration::from_millis(60));
+                type_text(gateway)?;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+
+            click_client_ratio(hwnd, 0.50, 0.48)?; // 账号
+            std::thread::sleep(Duration::from_millis(180));
+            tap_vk_with_mod(0x41, 0x11)?;
+            std::thread::sleep(Duration::from_millis(60));
+            type_text(username)?;
+            std::thread::sleep(Duration::from_millis(150));
+
+            tap_vk(0x09)?; // Tab → 密码
+            std::thread::sleep(Duration::from_millis(150));
+            if !password.is_empty() {
+                tap_vk_with_mod(0x41, 0x11)?;
+                std::thread::sleep(Duration::from_millis(60));
+                type_text(password)?;
+                std::thread::sleep(Duration::from_millis(150));
+            }
+
+            // 密码框回车提交；再点登录按钮坐标兜底（表单在窗口偏左）。
+            press_enter();
+            std::thread::sleep(Duration::from_millis(250));
+            for (x, y) in [(0.42, 0.68), (0.50, 0.68), (0.42, 0.70)] {
+                click_client_ratio(hwnd, x, y)?;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(AutofillResult::Submitted)
+        }
+
+        fn click_client_ratio(hwnd: HWND, rx: f64, ry: f64) -> Result<(), String> {
+            let mut client = RECT::default();
+            unsafe {
+                GetClientRect(hwnd, &mut client).map_err(|_| "无法读取客户端窗口区域")?;
+            }
+            let width = (client.right - client.left).max(1) as f64;
+            let height = (client.bottom - client.top).max(1) as f64;
+            let mut point = POINT {
+                x: (width * rx) as i32,
+                y: (height * ry) as i32,
+            };
+            unsafe {
+                if !ClientToScreen(hwnd, &mut point).as_bool() {
+                    return Err("无法换算屏幕坐标".into());
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            move_click(point.x, point.y)
+        }
+
+        fn move_click(x: i32, y: i32) -> Result<(), String> {
+            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as i64;
+            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as i64;
+            let abs_x = ((x as i64) * 65535 / (screen_w - 1)).clamp(0, 65535) as u32;
+            let abs_y = ((y as i64) * 65535 / (screen_h - 1)).clamp(0, 65535) as u32;
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: abs_x as i32,
+                            dy: abs_y as i32,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: abs_x as i32,
+                            dy: abs_y as i32,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: abs_x as i32,
+                            dy: abs_y as i32,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            unsafe {
+                if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err("模拟鼠标点击失败".into());
                 }
             }
+            Ok(())
         }
 
         fn wait_for_window(program: &Path, timeout: Duration) -> Result<HWND, String> {
