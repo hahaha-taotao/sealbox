@@ -35,6 +35,13 @@ export interface VpnConnectResult {
   started: boolean;
   message: string;
 }
+export interface VpnRuntimeStatus {
+  connection_id: string;
+  state: "disconnected" | "connecting" | "connected" | "client_running" | "unknown" | "unavailable";
+  message: string;
+  can_disconnect: boolean;
+  can_close: boolean;
+}
 
 export type EntryKind =
   | "website"
@@ -568,6 +575,9 @@ export const api = {
   vpnGet: () => invoke<VpnDeskView>("vpn_workbench_get"),
   vpnSave: (workbench: VpnWorkbench) => invoke<VpnWorkbench>("vpn_workbench_save", { workbench }),
   vpnConnect: (connectionId: string) => invoke<VpnConnectResult>("vpn_connect", { connectionId }),
+  vpnRuntimeStatus: () => invoke<VpnRuntimeStatus[]>("vpn_runtime_status"),
+  vpnDisconnect: (connectionId: string) => invoke<void>("vpn_disconnect", { connectionId }),
+  vpnCloseClient: (connectionId: string) => invoke<void>("vpn_close_client", { connectionId }),
   vpnCancel: (sessionId: number) => invoke("vpn_cancel", { sessionId }),
   vpnFinishOpen: (sessionId: number) => invoke("vpn_finish_open", { sessionId }),
   vpnPlan: (portalId: string, reachable: boolean, explicitSwitch: boolean) =>
