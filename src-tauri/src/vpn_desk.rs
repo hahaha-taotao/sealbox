@@ -898,33 +898,28 @@ mod runtime {
             username: &str,
             password: &str,
         ) -> Result<AutofillResult, String> {
-            // aTrust 登录页在 Chromium 里，UIA 读不到控件。实测用坐标点账号框，再 Tab 到密码。
-            if !gateway.is_empty() {
-                click_client_ratio(hwnd, 0.50, 0.37)?;
-                std::thread::sleep(Duration::from_millis(150));
-                tap_vk_with_mod(0x41, 0x11)?; // Ctrl+A
-                std::thread::sleep(Duration::from_millis(60));
-                type_text(gateway)?;
-                std::thread::sleep(Duration::from_millis(120));
-            }
+            // aTrust 登录页在 Chromium 里，UIA 读不到控件。
+            // 真机可用序列：点账号框 → Ctrl+A 输入账号 → Tab → 直接输入密码（不要 Ctrl+A）。
+            // 若 Tab 失败时还 Ctrl+A，会把密码写进账号框——这就是用户遇到的 bug。
+            force_foreground(hwnd)?;
+            let _ = gateway; // 地址通常已由客户端记住；再填会打乱 Tab 顺序。
 
-            click_client_ratio(hwnd, 0.50, 0.48)?; // 账号
-            std::thread::sleep(Duration::from_millis(180));
+            click_client_ratio(hwnd, 0.50, 0.48)?;
+            std::thread::sleep(Duration::from_millis(250));
             tap_vk_with_mod(0x41, 0x11)?;
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(100));
             type_text(username)?;
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(350));
 
-            tap_vk(0x09)?; // Tab → 密码
-            std::thread::sleep(Duration::from_millis(150));
+            // 真机验证：账号框一次 Tab 就到密码框。不要 Ctrl+A。
+            tap_vk(0x09)?;
+            std::thread::sleep(Duration::from_millis(300));
+
             if !password.is_empty() {
-                tap_vk_with_mod(0x41, 0x11)?;
-                std::thread::sleep(Duration::from_millis(60));
                 type_text(password)?;
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(200));
             }
 
-            // 密码框回车提交；再点登录按钮坐标兜底（表单在窗口偏左）。
             press_enter();
             std::thread::sleep(Duration::from_millis(250));
             for (x, y) in [(0.42, 0.68), (0.50, 0.68), (0.42, 0.70)] {
@@ -933,6 +928,21 @@ mod runtime {
             }
             std::thread::sleep(Duration::from_millis(400));
             Ok(AutofillResult::Submitted)
+        }
+
+        fn force_foreground(hwnd: HWND) -> Result<(), String> {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+                if !SetForegroundWindow(hwnd).as_bool() {
+                    click_client_ratio(hwnd, 0.5, 0.2)?;
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            Ok(())
         }
 
         fn click_client_ratio(hwnd: HWND, rx: f64, ry: f64) -> Result<(), String> {
