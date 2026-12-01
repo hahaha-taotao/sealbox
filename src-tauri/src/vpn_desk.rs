@@ -788,8 +788,6 @@ mod runtime {
     enum AutofillResult {
         Submitted,
         FilledOnly,
-        #[allow(dead_code)]
-        NeedMfa,
     }
 
     mod autofill {
