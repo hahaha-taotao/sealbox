@@ -29,11 +29,18 @@ pub struct VpnConnection {
     pub id: String,
     pub client: VpnClient,
     pub label: String,
-    /// 网关或已导入配置名。不是口令。
+    /// 网关地址或已导入配置名。不是口令。
     pub gateway: String,
     /// 用户指定的 Windows 程序。空字符串表示使用默认安装路径。
     #[serde(default)]
     pub program: String,
+    /// 绑定的密码库 VPN 账号 ID。只存引用，不存密码。
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub default_account_id: Option<String>,
+    #[serde(default)]
+    pub ask_each_time: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +85,90 @@ pub enum PortalError {
     DuplicateAccount,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionError {
+    EmptyId,
+    EmptyLabel,
+    DefaultNotBound,
+    DuplicateAccount,
+}
+
+fn normalize_account_bindings(
+    account_ids: Vec<String>,
+    default_account_id: Option<String>,
+) -> Result<(Vec<String>, Option<String>), ConnectionError> {
+    let mut seen = Vec::new();
+    for id in account_ids {
+        let id = id.trim().to_string();
+        if id.is_empty() || seen.contains(&id) {
+            return Err(ConnectionError::DuplicateAccount);
+        }
+        seen.push(id);
+    }
+    if let Some(default_id) = default_account_id.as_deref() {
+        if !seen.iter().any(|id| id == default_id) {
+            return Err(ConnectionError::DefaultNotBound);
+        }
+    }
+    Ok((seen, default_account_id))
+}
+
+pub fn normalize_connection(mut connection: VpnConnection) -> Result<VpnConnection, ConnectionError> {
+    connection.id = connection.id.trim().to_string();
+    connection.label = connection.label.trim().to_string();
+    connection.gateway = connection.gateway.trim().to_string();
+    if connection.id.is_empty() {
+        return Err(ConnectionError::EmptyId);
+    }
+    if connection.label.is_empty() {
+        return Err(ConnectionError::EmptyLabel);
+    }
+    let (account_ids, default_account_id) =
+        normalize_account_bindings(connection.account_ids, connection.default_account_id)?;
+    connection.account_ids = account_ids;
+    connection.default_account_id = default_account_id;
+    if connection.account_ids.len() <= 1 {
+        connection.ask_each_time = false;
+    }
+    Ok(connection)
+}
+
+/// 把旧版 portals 上的账号绑定合并进对应连接，然后清空 portals（UI 已不再使用）。
+pub fn migrate_portals_onto_connections(mut workbench: VpnWorkbench) -> VpnWorkbench {
+    for portal in workbench.portals.drain(..) {
+        let Some(connection) = workbench
+            .connections
+            .iter_mut()
+            .find(|item| item.id == portal.connection_id)
+        else {
+            continue;
+        };
+        for id in portal.account_ids {
+            let id = id.trim().to_string();
+            if id.is_empty() || connection.account_ids.iter().any(|existing| existing == &id) {
+                continue;
+            }
+            connection.account_ids.push(id);
+        }
+        if connection.default_account_id.is_none() {
+            if let Some(default_id) = portal.default_account_id {
+                if connection
+                    .account_ids
+                    .iter()
+                    .any(|id| id == &default_id)
+                {
+                    connection.default_account_id = Some(default_id);
+                }
+            }
+        }
+        if portal.ask_each_time && connection.account_ids.len() > 1 {
+            connection.ask_each_time = true;
+        }
+    }
+    workbench.portals.clear();
+    workbench
+}
+
 pub fn normalize_portal(
     mut portal: VpnPortal,
     connections: &[VpnConnection],
@@ -99,20 +190,16 @@ pub fn normalize_portal(
     if !connections.iter().any(|item| item.id == portal.connection_id) {
         return Err(PortalError::MissingConnection);
     }
-    let mut seen = Vec::new();
-    for id in portal.account_ids.drain(..) {
-        let id = id.trim().to_string();
-        if id.is_empty() || seen.contains(&id) {
-            return Err(PortalError::DuplicateAccount);
-        }
-        seen.push(id);
-    }
-    portal.account_ids = seen;
-    if let Some(default_id) = portal.default_account_id.as_deref() {
-        if !portal.account_ids.iter().any(|id| id == default_id) {
-            return Err(PortalError::DefaultNotBound);
-        }
-    }
+    let (account_ids, default_account_id) =
+        normalize_account_bindings(portal.account_ids, portal.default_account_id).map_err(
+            |err| match err {
+                ConnectionError::DuplicateAccount => PortalError::DuplicateAccount,
+                ConnectionError::DefaultNotBound => PortalError::DefaultNotBound,
+                ConnectionError::EmptyId | ConnectionError::EmptyLabel => PortalError::EmptyName,
+            },
+        )?;
+    portal.account_ids = account_ids;
+    portal.default_account_id = default_account_id;
     portal.auto_submit = false;
     Ok(portal)
 }
@@ -313,7 +400,7 @@ pub fn launch_plan(client: &VpnClient, installed_path: Option<&str>, platform_wi
             program: program.to_string(),
         },
         None => LaunchPlan::Unavailable {
-            reason: format!("未找到已安装的 {}。可在入口设置中指定客户端程序。", client.label()),
+            reason: format!("未找到已安装的 {}。可在连接设置中指定客户端程序。", client.label()),
         },
     }
 }
@@ -359,6 +446,9 @@ mod tests {
             label: "办公".into(),
             gateway: "vpn.example".into(),
             program: String::new(),
+            account_ids: Vec::new(),
+            default_account_id: None,
+            ask_each_time: false,
         }
     }
 
@@ -367,6 +457,49 @@ mod tests {
         let saved = normalize_portal(portal(&["a", "b"], Some("a"), false), &[conn()]).unwrap();
         assert!(!saved.auto_submit);
         assert!(normalize_portal(portal(&["a"], Some("b"), false), &[conn()]).is_err());
+    }
+
+    #[test]
+    fn connection_keeps_account_bindings() {
+        let mut item = conn();
+        item.account_ids = vec!["a".into(), "b".into()];
+        item.default_account_id = Some("a".into());
+        item.ask_each_time = true;
+        let saved = normalize_connection(item).unwrap();
+        assert_eq!(saved.account_ids, ["a", "b"]);
+        assert_eq!(saved.default_account_id.as_deref(), Some("a"));
+        assert!(saved.ask_each_time);
+
+        let mut bad = conn();
+        bad.account_ids = vec!["a".into()];
+        bad.default_account_id = Some("b".into());
+        assert_eq!(normalize_connection(bad), Err(ConnectionError::DefaultNotBound));
+    }
+
+    #[test]
+    fn migrate_portals_merges_accounts_onto_connections() {
+        let mut workbench = VpnWorkbench {
+            connections: vec![conn()],
+            portals: vec![
+                portal(&["a", "b"], Some("a"), true),
+                VpnPortal {
+                    id: "p2".into(),
+                    name: "另一入口".into(),
+                    target_kind: VpnTargetKind::App,
+                    target: "远程桌面".into(),
+                    connection_id: "missing".into(),
+                    account_ids: vec!["ghost".into()],
+                    default_account_id: None,
+                    ask_each_time: false,
+                    auto_submit: false,
+                },
+            ],
+        };
+        workbench = migrate_portals_onto_connections(workbench);
+        assert!(workbench.portals.is_empty());
+        assert_eq!(workbench.connections[0].account_ids, ["a", "b"]);
+        assert_eq!(workbench.connections[0].default_account_id.as_deref(), Some("a"));
+        assert!(workbench.connections[0].ask_each_time);
     }
 
     #[test]

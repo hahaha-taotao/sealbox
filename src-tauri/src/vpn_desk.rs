@@ -2,8 +2,8 @@ use crate::commands::{map_err, AppState};
 use crate::lock::lock_session;
 use crate::vault::{EntryKind, ListFilter};
 use sealbox_core::vpn::{
-    normalize_program_path, probe_clients, session_may_open, ConnectSession, KnownAccount,
-    VpnConnection, VpnWorkbench,
+    migrate_portals_onto_connections, normalize_connection, normalize_program_path, probe_clients,
+    session_may_open, ConnectSession, KnownAccount, VpnConnection, VpnWorkbench,
 };
 use serde::Serialize;
 use std::sync::Mutex;
@@ -41,12 +41,13 @@ fn windows() -> bool {
 }
 
 fn load_workbench(vault: &crate::vault::Vault) -> VpnWorkbench {
-    vault
+    let loaded = vault
         .get_setting(SETTING_KEY)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    migrate_portals_onto_connections(loaded)
 }
 
 #[tauri::command]
@@ -93,16 +94,16 @@ pub fn vpn_workbench_save(
 ) -> Result<VpnWorkbench, String> {
     let raw = serde_json::to_string(&workbench).map_err(|e| e.to_string())?;
     if raw.to_ascii_lowercase().contains("password") || raw.contains("cookie") {
-        return Err("入口设置不能包含密码或 Cookie".into());
+        return Err("VPN 设置不能包含密码或 Cookie".into());
     }
+    // 访问入口已退役：保存前先迁移旧绑定，再只保留连接。
+    let migrated = migrate_portals_onto_connections(workbench);
     let mut cleaned = VpnWorkbench {
-        connections: workbench.connections,
+        connections: Vec::new(),
         portals: Vec::new(),
     };
-    for connection in &mut cleaned.connections {
-        connection.id = connection.id.trim().to_string();
-        connection.label = connection.label.trim().to_string();
-        connection.gateway = connection.gateway.trim().to_string();
+    for connection in migrated.connections {
+        let mut connection = normalize_connection(connection).map_err(|err| format!("{err:?}"))?;
         connection.program = normalize_program_path(&connection.program)?;
         if windows()
             && !connection.program.is_empty()
@@ -110,15 +111,7 @@ pub fn vpn_workbench_save(
         {
             return Err(format!("客户端程序不存在：{}", connection.program));
         }
-        if connection.id.is_empty() || connection.label.is_empty() {
-            return Err("连接需要名称".into());
-        }
-    }
-    for portal in workbench.portals {
-        cleaned.portals.push(
-            sealbox_core::vpn::normalize_portal(portal, &cleaned.connections)
-                .map_err(|err| format!("{err:?}"))?,
-        );
+        cleaned.connections.push(connection);
     }
     let stored = serde_json::to_string(&cleaned).map_err(|e| e.to_string())?;
     let mut session = lock_session(&state.session);
@@ -213,8 +206,13 @@ pub async fn vpn_runtime_status(
 pub async fn vpn_connect(
     state: State<'_, AppState>,
     connection_id: String,
+    account_id: Option<String>,
 ) -> Result<VpnConnectResult, String> {
     let connection = saved_connection(&state, &connection_id)?;
+    let credentials = match account_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(load_vpn_credentials(&state, id)?),
+        None => None,
+    };
     let session_id = {
         let mut current = CONNECT_SESSION.lock().map_err(|_| "VPN 会话不可用")?;
         current.id += 1;
@@ -222,10 +220,10 @@ pub async fn vpn_connect(
         current.id
     };
     #[cfg(windows)]
-    let result = vpn_worker(move || runtime::connect(&connection)).await?;
+    let result = vpn_worker(move || runtime::connect(&connection, credentials)).await?;
     #[cfg(not(windows))]
     let result = {
-        let _ = connection;
+        let _ = (connection, credentials);
         Err(UNSUPPORTED_PLATFORM.to_string())
     };
     let (started, message) = match result {
@@ -237,6 +235,31 @@ pub async fn vpn_connect(
         started,
         message,
     })
+}
+
+#[derive(Clone)]
+struct VpnCredentials {
+    username: String,
+    password: zeroize::Zeroizing<String>,
+}
+
+fn load_vpn_credentials(state: &AppState, account_id: &str) -> Result<VpnCredentials, String> {
+    let mut session = lock_session(&state.session);
+    session.require_unlocked().map_err(map_err)?;
+    let dek = *session.dek().map_err(map_err)?;
+    let vault = session.vault().map_err(map_err)?;
+    let payload = vault.get_active_secret(&dek, account_id).map_err(map_err)?;
+    match payload {
+        crate::vault::SecretPayload::Vpn {
+            username,
+            password,
+            ..
+        } => Ok(VpnCredentials {
+            username: username.unwrap_or_default(),
+            password: zeroize::Zeroizing::new(password),
+        }),
+        _ => Err("所选条目不是 VPN 账号".into()),
+    }
 }
 
 #[tauri::command]
@@ -359,7 +382,7 @@ mod runtime {
                 .find_map(|path| existing_exe(Path::new(path)))
                 .ok_or_else(|| {
                     format!(
-                        "未找到已安装的 {}。可在入口设置中指定客户端程序。",
+                        "未找到已安装的 {}。可在连接设置中指定客户端程序。",
                         connection.client.label()
                     )
                 })?,
@@ -701,22 +724,342 @@ mod runtime {
         Ok(())
     }
 
-    pub(super) fn connect(connection: &VpnConnection) -> Result<String, String> {
+    pub(super) fn connect(
+        connection: &VpnConnection,
+        credentials: Option<super::VpnCredentials>,
+    ) -> Result<String, String> {
         match resolve(connection)? {
-            Adapter::Tailscale { cli, gui } => tailscale_connect(&cli, gui.as_deref()),
+            Adapter::Tailscale { cli, gui } => {
+                let _ = credentials;
+                tailscale_connect(&cli, gui.as_deref())
+            }
             Adapter::OpenVpn { program } => {
+                let _ = credentials;
                 openvpn_shortcut(&program, &connection.gateway, true)?;
                 Ok("已向 OpenVPN Connect 请求连接该配置。请在官方客户端完成登录或 MFA 并确认隧道状态。".into())
             }
             Adapter::Manual { program } => {
                 let started = launch_gui(&program)?;
                 let client = connection.client.label();
-                Ok(if started {
-                    format!("已启动 {client} 的程序。请在官方客户端选择连接、登录并确认隧道状态。")
-                } else {
-                    format!("{client} 的客户端进程已在运行，无需重复启动。请切换到客户端操作。")
-                })
+                match credentials {
+                    Some(creds) => sangfor_autofill(
+                        connection.client.clone(),
+                        &program,
+                        connection.gateway.trim(),
+                        &creds,
+                        started,
+                    ),
+                    None => Ok(if started {
+                        format!("已启动 {client}。未绑定账号，请在客户端手动登录。")
+                    } else {
+                        format!("{client} 已在运行。未绑定账号，请在客户端手动登录。")
+                    }),
+                }
             }
+        }
+    }
+
+    fn sangfor_autofill(
+        client: VpnClient,
+        program: &Path,
+        gateway: &str,
+        creds: &super::VpnCredentials,
+        started: bool,
+    ) -> Result<String, String> {
+        let label = client.label();
+        // Best-effort: focus the client, then type username/password via UI Automation.
+        // EasyConnect/aTrust login UIs are Chromium/WebView based and vary by version.
+        match autofill::fill_login(program, gateway, &creds.username, creds.password.as_str()) {
+            Ok(AutofillResult::Submitted) => Ok(format!(
+                "已{}并尝试自动登录 {label}。若出现验证码或 MFA，请在客户端完成。",
+                if started { "启动" } else { "切换到" }
+            )),
+            Ok(AutofillResult::FilledOnly) => Ok(format!(
+                "已填入账号密码，但未能确认点击登录。请在 {label} 中确认。"
+            )),
+            Err(reason) => Err(format!(
+                "{}{label} 后自动登录失败：{reason}。请在客户端手动登录。",
+                if started { "已启动" } else { "已打开" }
+            )),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AutofillResult {
+        Submitted,
+        FilledOnly,
+        #[allow(dead_code)]
+        NeedMfa,
+    }
+
+    mod autofill {
+        use super::*;
+        use windows::core::BSTR;
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
+            TreeScope_Descendants, UIA_EditControlTypeId, UIA_NamePropertyId,
+            UIA_ValuePatternId,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        pub(super) fn fill_login(
+            program: &Path,
+            gateway: &str,
+            username: &str,
+            password: &str,
+        ) -> Result<AutofillResult, String> {
+            if username.is_empty() && password.is_empty() {
+                return Err("账号和密码都为空".into());
+            }
+            let target = wait_for_window(program, Duration::from_secs(12))?;
+            unsafe {
+                let _ = ShowWindow(target, SW_RESTORE);
+                let _ = SetForegroundWindow(target);
+            }
+            std::thread::sleep(Duration::from_millis(400));
+
+            // COM UI Automation for edit fields; fall back to typed input if needed.
+            let filled = unsafe { try_uia_fill(target, gateway, username, password) };
+            match filled {
+                Ok(result) => Ok(result),
+                Err(_) => {
+                    type_credentials(username, password)?;
+                    Ok(AutofillResult::FilledOnly)
+                }
+            }
+        }
+
+        fn wait_for_window(program: &Path, timeout: Duration) -> Result<HWND, String> {
+            let needle = program
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("EasyConnect")
+                .to_ascii_lowercase();
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(hwnd) = find_window_by_title_hint(&needle) {
+                    return Ok(hwnd);
+                }
+                if Instant::now() >= deadline {
+                    return Err("等待客户端登录窗口超时".into());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        struct EnumState {
+            needle: String,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam.0 as *mut EnumState);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            if title.contains(&state.needle)
+                || title.contains("easyconnect")
+                || title.contains("atrust")
+                || title.contains("sangfor")
+                || title.contains("深信服")
+            {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 {
+                    state.found = hwnd;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        fn find_window_by_title_hint(needle: &str) -> Option<HWND> {
+            let mut state = EnumState {
+                needle: needle.to_string(),
+                found: HWND::default(),
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut _ as isize));
+            }
+            if state.found.is_invalid() {
+                None
+            } else {
+                Some(state.found)
+            }
+        }
+
+        unsafe fn try_uia_fill(
+            hwnd: HWND,
+            gateway: &str,
+            username: &str,
+            password: &str,
+        ) -> Result<AutofillResult, String> {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|_| "无法初始化 UI Automation")?;
+            let root = automation
+                .ElementFromHandle(hwnd)
+                .map_err(|_| "无法读取客户端窗口")?;
+            let condition = automation
+                .CreatePropertyCondition(UIA_NamePropertyId, &"".into())
+                .ok();
+            let _ = condition;
+            // Collect edit controls under the window.
+            let true_cond = automation
+                .CreateTrueCondition()
+                .map_err(|_| "无法创建 UI 条件")?;
+            let edits = root
+                .FindAll(TreeScope_Descendants, &true_cond)
+                .map_err(|_| "无法枚举客户端控件")?;
+            let count = edits.Length().unwrap_or(0);
+            let mut edit_elems: Vec<IUIAutomationElement> = Vec::new();
+            for i in 0..count {
+                if let Ok(elem) = edits.GetElement(i) {
+                    if elem.CurrentControlType().ok() == Some(UIA_EditControlTypeId) {
+                        edit_elems.push(elem);
+                    }
+                }
+            }
+            if edit_elems.is_empty() {
+                CoUninitialize();
+                return Err("未找到可填写的输入框".into());
+            }
+
+            let mut fields = edit_elems.into_iter();
+            if !gateway.is_empty() {
+                if let Some(elem) = fields.next() {
+                    set_value(&elem, gateway)?;
+                }
+            }
+            if let Some(elem) = fields.next() {
+                set_value(&elem, username)?;
+            }
+            if let Some(elem) = fields.next() {
+                set_value(&elem, password)?;
+            }
+            // Try Enter to submit.
+            press_enter();
+            std::thread::sleep(Duration::from_millis(300));
+            CoUninitialize();
+            Ok(AutofillResult::Submitted)
+        }
+
+        unsafe fn set_value(elem: &IUIAutomationElement, value: &str) -> Result<(), String> {
+            let pattern = elem
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .map_err(|_| "输入框不支持填写")?;
+            pattern
+                .SetValue(&BSTR::from(value))
+                .map_err(|_| "写入输入框失败")?;
+            Ok(())
+        }
+
+        fn type_credentials(username: &str, password: &str) -> Result<(), String> {
+            // Tab through common Sangfor layouts: address -> user -> password -> Enter.
+            std::thread::sleep(Duration::from_millis(200));
+            type_text(username)?;
+            tap_vk(0x09)?; // Tab
+            type_text(password)?;
+            press_enter();
+            Ok(())
+        }
+
+        fn type_text(text: &str) -> Result<(), String> {
+            for ch in text.chars() {
+                tap_unicode(ch)?;
+            }
+            Ok(())
+        }
+
+        fn press_enter() {
+            let _ = tap_vk(0x0D);
+        }
+
+        fn tap_vk(vk: u16) -> Result<(), String> {
+            send_key(VIRTUAL_KEY(vk), KEYBD_EVENT_FLAGS(0))?;
+            send_key(VIRTUAL_KEY(vk), KEYEVENTF_KEYUP)
+        }
+
+        fn tap_unicode(ch: char) -> Result<(), String> {
+            let code = ch as u32;
+            if code > 0xFFFF {
+                return Err("不支持的字符".into());
+            }
+            unsafe {
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: code as u16,
+                                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: code as u16,
+                                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE
+                                    | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                ];
+                if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    return Err("模拟键盘输入失败".into());
+                }
+            }
+            Ok(())
+        }
+
+        fn send_key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> Result<(), String> {
+            unsafe {
+                let mut input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                if SendInput(std::slice::from_mut(&mut input), std::mem::size_of::<INPUT>() as i32)
+                    == 0
+                {
+                    return Err("模拟按键失败".into());
+                }
+            }
+            Ok(())
         }
     }
 
@@ -736,6 +1079,60 @@ mod runtime {
             Adapter::Manual { .. } => {
                 Err("此连接没有可用的隧道控制接口，请在官方客户端断开。".into())
             }
+        }
+    }
+
+    fn sangfor_tunnel_up(client: VpnClient) -> bool {
+        match client {
+            VpnClient::EasyConnect | VpnClient::Atrust => adapters::sangfor_up(client),
+            _ => false,
+        }
+    }
+
+    mod adapters {
+        use sealbox_core::vpn::VpnClient;
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+            GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        };
+        use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+        pub(super) fn sangfor_up(client: VpnClient) -> bool {
+            let needles: &[&str] = match client {
+                VpnClient::EasyConnect => &["sangfor ssl vpn", "ssl vpn cs support", "easyconnect"],
+                VpnClient::Atrust => &["sangfor atrust", "atrust vnic"],
+                _ => return false,
+            };
+            unsafe { adapter_description_up(needles) }
+        }
+
+        unsafe fn adapter_description_up(needles: &[&str]) -> bool {
+            let mut size = 0u32;
+            let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+            let _ = GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, None, &mut size);
+            if size == 0 {
+                return false;
+            }
+            let mut buf = vec![0u8; size as usize];
+            let head = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+            if GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(head), &mut size) != 0 {
+                return false;
+            }
+            let mut current = head;
+            while !current.is_null() {
+                let adapter = &*current;
+                let desc = adapter.Description.to_string().unwrap_or_default().to_ascii_lowercase();
+                let name = adapter.FriendlyName.to_string().unwrap_or_default().to_ascii_lowercase();
+                let matched = needles
+                    .iter()
+                    .any(|needle| desc.contains(needle) || name.contains(needle));
+                // OperStatus 1 = IfOperStatusUp
+                if matched && adapter.OperStatus.0 == 1 {
+                    return true;
+                }
+                current = adapter.Next;
+            }
+            false
         }
     }
 
@@ -765,16 +1162,28 @@ mod runtime {
                     "OpenVPN Connect 不提供隧道状态查询。断开命令只针对网关栏指定的配置，请在官方客户端确认。".into(),
                     true,
                 ),
-                Adapter::Manual { .. } if running => (
-                    Status::ClientRunning,
-                    "客户端进程由 Sealbox 启动；同一程序的卡片共用这个进程。进程在运行不代表隧道已连接。".into(),
-                    false,
-                ),
-                Adapter::Manual { .. } => (
-                    Status::Unknown,
-                    "没有可确认的 Sealbox 自有进程。客户端可能已接管启动，请在客户端确认进程和隧道状态。".into(),
-                    false,
-                ),
+                Adapter::Manual { .. } => {
+                    let tunnel = sangfor_tunnel_up(connection.client);
+                    if tunnel {
+                        (
+                            Status::Connected,
+                            "检测到 Sangfor 虚拟网卡已连接。".into(),
+                            false,
+                        )
+                    } else if running {
+                        (
+                            Status::ClientRunning,
+                            "客户端进程在运行，隧道尚未连接。".into(),
+                            false,
+                        )
+                    } else {
+                        (
+                            Status::Disconnected,
+                            "未检测到已连接的 Sangfor 隧道。".into(),
+                            false,
+                        )
+                    }
+                }
             };
             let mut status = VpnRuntimeStatus::new(connection.id, state, message);
             status.can_disconnect = can_disconnect;

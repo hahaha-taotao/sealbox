@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, type VpnConnection, type VpnDeskView, type VpnPortal, type VpnRuntimeStatus, type VpnWorkbench as Store } from "../../lib/tauri";
+import { api, type VpnConnection, type VpnDeskView, type VpnRuntimeStatus, type VpnWorkbench as Store } from "../../lib/tauri";
 import { withNativeDialog } from "../../lib/native-dialog";
 
 const clients = [
@@ -23,16 +22,16 @@ const icons = {
 };
 
 const runtimeLabels: Record<VpnRuntimeStatus["state"], string> = {
-  disconnected: "隧道未连接",
-  connecting: "隧道连接中",
-  connected: "隧道已连接",
+  disconnected: "未连接",
+  connecting: "连接中",
+  connected: "已连接",
   client_running: "客户端运行中",
   unknown: "状态未知",
   unavailable: "不可用",
 };
 const connectionActions = {
   connect: { label: "连接", pending: "正在连接…" },
-  disconnect: { label: "断开隧道", pending: "正在断开…" },
+  disconnect: { label: "断开", pending: "正在断开…" },
   close: { label: "关闭客户端", pending: "正在关闭…" },
   delete: { label: "删除", pending: "正在删除…" },
 };
@@ -42,29 +41,21 @@ const runtimePollInterval = 3_000;
 
 const view = ref<VpnDeskView | null>(null);
 const loading = ref(true);
-const selectedId = ref("");
 const draft = ref<Store | null>(null);
-const settingsTab = ref<"portals" | "connections">("portals");
-const editPortalId = ref("");
 const editConnectionId = ref("");
 const query = ref("");
-const busy = ref(false);
 const saving = ref(false);
 const error = ref("");
-const message = ref("");
 const saveNotice = ref("");
-const portalNameInput = useTemplateRef<HTMLInputElement>("portalNameInput");
-const portalList = useTemplateRef<HTMLDivElement>("portalList");
 const connectionNameInput = useTemplateRef<HTMLInputElement>("connectionNameInput");
 const connectionSection = useTemplateRef<HTMLElement>("connectionSection");
 const addConnectionButton = useTemplateRef<HTMLButtonElement>("addConnectionButton");
 const askAccount = ref(false);
-const pending = ref<{ portal: VpnPortal; sessionId: number; accountId: string | null; message: string } | null>(null);
+const askConnection = ref<VpnConnection | null>(null);
 const cardAction = ref<{ id: string; action: ConnectionAction } | null>(null);
 const cardFeedback = ref(new Map<string, { message: string; failed: boolean }>());
 const runtimeStatuses = ref<Map<string, VpnRuntimeStatus> | null>(null);
 const runtimeFailed = ref(false);
-let settingsFromCard = false;
 let disposed = false;
 let runtimeTimer: ReturnType<typeof setTimeout> | undefined;
 let runtimePolling = false;
@@ -77,9 +68,8 @@ const connectionCards = computed(() => (store.value?.connections ?? []).map((con
   feedback: cardFeedback.value.get(connection.id),
   activeAction: cardAction.value?.id === connection.id ? cardAction.value.action : null,
 })));
-const usedConnectionIds = computed(() => new Set(store.value?.portals.map((item) => item.connection_id)));
-const workbenchBusy = computed(() => busy.value || cardAction.value !== null);
-const cardsBlocked = computed(() => workbenchBusy.value || !!pending.value || askAccount.value);
+const workbenchBusy = computed(() => cardAction.value !== null || saving.value);
+const cardsBlocked = computed(() => workbenchBusy.value || askAccount.value);
 const canPollRuntime = computed(() => !!view.value?.windows && !!store.value?.connections.length
   && !workbenchBusy.value && !draft.value && !saving.value);
 const accounts = computed(() => view.value?.accounts.filter((item) => item.alive) ?? []);
@@ -88,47 +78,43 @@ const filteredAccounts = computed(() => {
   const q = query.value.trim().toLowerCase();
   return accounts.value.filter((item) => !q || `${item.title} ${item.account ?? ""}`.toLowerCase().includes(q));
 });
-const selected = computed(() => store.value?.portals.find((item) => item.id === selectedId.value));
-const selectedConnection = computed(() => connectionFor(selected.value));
-const selectableAccounts = computed(() => selected.value?.account_ids.flatMap((id) => {
-  const account = accountMap.value.get(id);
-  return account ? [account] : [];
-}) ?? []);
-const canChooseOther = computed(() => {
-  const portal = selected.value;
-  return !!portal && (selectableAccounts.value.length > 1 || (selectableAccounts.value.length === 1
-    && !!portal.default_account_id && !portal.ask_each_time && !accountMap.value.has(portal.default_account_id)));
-});
-const editingPortal = computed(() => draft.value?.portals.find((item) => item.id === editPortalId.value));
 const editingConnection = computed(() => draft.value?.connections.find((item) => item.id === editConnectionId.value));
-const connectionInUse = computed(() => !!editingConnection.value && draft.value?.portals.some((item) => item.connection_id === editingConnection.value?.id));
-const dirty = computed(() => draft.value !== null && JSON.stringify(draft.value) !== JSON.stringify(store.value));
-const step = computed(() => message.value ? 3 : pending.value ? 1 : askAccount.value || busy.value ? 0 : -1);
-const steps = computed(() => ["发起 VPN 连接", "确认 VPN 已连接", selected.value?.target_kind === "app" ? "手动打开本机应用" : "打开目标网页"]);
+const dirty = computed(() => draft.value !== null && JSON.stringify(draft.value) !== JSON.stringify({
+  connections: store.value?.connections ?? [],
+  portals: [],
+}));
 
 function clientLabel(client: VpnConnection["client"] | undefined) {
   return clients.find((item) => item.id === client)?.label ?? "未配置连接";
-}
-function connectionFor(portal?: VpnPortal) {
-  return store.value?.connections.find((item) => item.id === portal?.connection_id);
-}
-function detected(client: VpnConnection["client"]) {
-  return view.value?.clients.some((item) => item.client === client && item.installed) ?? false;
 }
 function detectedPath(client: VpnConnection["client"]) {
   return view.value?.clients.find((item) => item.client === client && item.installed)?.path ?? "";
 }
 function gatewayLabel(client: VpnConnection["client"]) {
-  return client === "open_vpn_connect" ? "配置名称或 ID" : "网关备注";
+  return client === "open_vpn_connect" ? "配置名称或 ID" : "地址 / 网关";
+}
+function accountTitleForConnection(connection: VpnConnection) {
+  if (!connection.account_ids?.length) return "未绑定账号";
+  if (!connection.ask_each_time && connection.default_account_id && !accountMap.value.has(connection.default_account_id)) {
+    return "默认账号失效";
+  }
+  if (connection.account_ids.length === 1) {
+    const account = accountMap.value.get(connection.account_ids[0]);
+    return account ? `${account.title}${account.account ? ` · ${account.account}` : ""}` : accountTitle(connection.account_ids[0]);
+  }
+  if (!connection.ask_each_time && connection.default_account_id) {
+    return `默认 · ${accountTitle(connection.default_account_id)}`;
+  }
+  return `${connection.account_ids.length} 个账号`;
 }
 function connectionNote(connection: VpnConnection) {
   if (connection.client === "open_vpn_connect") {
-    return "使用默认路径安装的官方 OpenVPN Connect 时，填写已导入配置的准确名称或 ID 即可发起连接。留空或使用其他程序时，请在客户端手动连接并确认状态。";
+    return "填写已导入配置的准确名称或 ID。";
   }
   if (connection.client === "tailscale") {
-    return "Tailscale 沿用当前登录账号。所有 Tailscale 卡片共用本机隧道，连接或断开会影响整台电脑。网关备注仅供参考。";
+    return "Tailscale 沿用当前登录；多张卡片共用本机隧道。";
   }
-  return `网关备注仅供参考。请在 ${clientLabel(connection.client)} 客户端手动连接并确认状态。`;
+  return "填写 VPN 地址或网关，连接时会尝试自动登录。";
 }
 function connectionProgramNote(connection: VpnConnection) {
   if (!view.value?.windows) return "此平台不启动 VPN 客户端。";
@@ -140,32 +126,14 @@ function connectionProgramNote(connection: VpnConnection) {
   if (path) return `已检测到：${path}`;
   return "未在默认安装路径检测到客户端。可手动选择程序。";
 }
-const clientMissing = computed(() => {
-  const connection = selectedConnection.value;
-  return !!view.value?.windows && !!connection && connection.client !== "tailscale"
-    && !connection.program.trim() && !detected(connection.client);
-});
 function accountTitle(id: string) {
   return accountMap.value.get(id)?.title ?? `已失效 · ${id.slice(0, 8)}`;
 }
-function accountSummary(portal: VpnPortal) {
-  if (!portal.account_ids.length) return "客户端会话";
-  if (!portal.ask_each_time && portal.default_account_id && !accountMap.value.has(portal.default_account_id)) return "默认账号失效";
-  return portal.account_ids.length === 1 ? "1 个账号" : `${portal.account_ids.length} 个账号`;
-}
-function targetLabel(portal: VpnPortal) {
-  if (portal.target_kind === "app") return portal.target;
-  try { return new URL(portal.target).host || portal.target; } catch { return portal.target; }
-}
 function resetFeedback() {
   error.value = "";
-  message.value = "";
   saveNotice.value = "";
   askAccount.value = false;
-}
-function syncSelection(preferred = selectedId.value) {
-  const portals = store.value?.portals ?? [];
-  selectedId.value = portals.find((item) => item.id === preferred)?.id ?? portals[0]?.id ?? "";
+  askConnection.value = null;
 }
 function clearRuntimeStatus() {
   runtimeStatuses.value = null;
@@ -206,7 +174,7 @@ function runtimeLabel(id: string) {
 }
 function cardActionEnabled(id: string, action: ConnectionAction) {
   if (cardsBlocked.value) return false;
-  if (action === "delete") return !usedConnectionIds.value.has(id);
+  if (action === "delete") return true;
   if (!view.value?.windows) return false;
   const status = runtimeStatuses.value?.get(id);
   if (action === "disconnect") return status?.can_disconnect === true;
@@ -224,9 +192,25 @@ async function runCardAction(connection: VpnConnection, action: ConnectionAction
   try {
     switch (action) {
       case "connect": {
-        const result = await api.vpnConnect(id);
+        const picked = (() => {
+          const ids = connection.account_ids ?? [];
+          if (!ids.length) return null as string | null;
+          if (connection.ask_each_time && ids.length > 1) return null;
+          if (!connection.ask_each_time && connection.default_account_id && accountMap.value.has(connection.default_account_id)) {
+            return connection.default_account_id;
+          }
+          const alive = ids.filter((item) => accountMap.value.has(item));
+          return alive.length === 1 ? alive[0] : (connection.default_account_id && accountMap.value.has(connection.default_account_id) ? connection.default_account_id : alive[0] ?? null);
+        })();
+        if ((connection.account_ids?.length ?? 0) > 1 && connection.ask_each_time) {
+          askConnection.value = connection;
+          askAccount.value = true;
+          cardAction.value = null;
+          return;
+        }
+        const result = await api.vpnConnect(id, picked);
         cardFeedback.value.set(id, {
-          message: result.message || (result.started ? "已发起连接，请确认隧道状态。" : "无法发起连接。"),
+          message: result.message || (result.started ? "已发起连接。" : "无法发起连接。"),
           failed: !result.started,
         });
         break;
@@ -258,14 +242,41 @@ async function runCardAction(connection: VpnConnection, action: ConnectionAction
     addConnectionButton.value?.focus();
   }
 }
+async function connectWithAccount(connection: VpnConnection | null, accountId: string) {
+  if (!connection) return;
+  askAccount.value = false;
+  askConnection.value = null;
+  const id = connection.id;
+  cardAction.value = { id, action: "connect" };
+  cardFeedback.value.delete(id);
+  clearRuntimeStatus();
+  try {
+    const result = await api.vpnConnect(id, accountId);
+    cardFeedback.value.set(id, {
+      message: result.message || (result.started ? "已发起连接。" : "无法发起连接。"),
+      failed: !result.started,
+    });
+  } catch (err) {
+    cardFeedback.value.set(id, { message: `连接失败：${String(err)}`, failed: true });
+  } finally {
+    cardAction.value = null;
+  }
+}
 async function load() {
   loading.value = true;
   resetFeedback();
   try {
     const loaded = await api.vpnGet();
     if (disposed) return;
+    // 兼容旧连接：补齐账号绑定字段
+    loaded.workbench.connections = loaded.workbench.connections.map((item) => ({
+      ...item,
+      account_ids: item.account_ids ?? [],
+      default_account_id: item.default_account_id ?? null,
+      ask_each_time: item.ask_each_time ?? false,
+      program: item.program ?? "",
+    }));
     view.value = loaded;
-    syncSelection();
   } catch (err) {
     error.value = String(err);
   } finally {
@@ -276,131 +287,77 @@ onMounted(load);
 onBeforeUnmount(() => {
   disposed = true;
   clearTimeout(runtimeTimer);
-  if (pending.value) void api.vpnCancel(pending.value.sessionId).catch(() => {});
 });
 
-async function abandonPending() {
-  const current = pending.value;
-  if (!current) return;
-  await api.vpnCancel(current.sessionId);
-  pending.value = null;
-}
-async function selectPortal(id: string) {
-  if (id === selectedId.value || workbenchBusy.value) return;
-  busy.value = true;
-  try {
-    await abandonPending();
-    selectedId.value = id;
-    resetFeedback();
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    busy.value = false;
-  }
-}
+
 async function openSettings(connection?: VpnConnection | "add") {
   if (!view.value || workbenchBusy.value || (connection && cardsBlocked.value)) return;
-  busy.value = true;
-  try {
-    await abandonPending();
-    if (disposed) return;
-    resetFeedback();
-    draft.value = JSON.parse(JSON.stringify(view.value.workbench));
-    settingsFromCard = !!connection;
-    editPortalId.value = selectedId.value;
-    editConnectionId.value = selectedConnection.value?.id ?? draft.value?.connections[0]?.id ?? "";
-    query.value = "";
-    settingsTab.value = connection || (!store.value?.portals.length && !store.value?.connections.length) ? "connections" : "portals";
-    if (connection === "add") addConnection();
-    else if (connection) editConnectionId.value = connection.id;
-    if (connection) {
-      await nextTick();
-      connectionNameInput.value?.focus();
-    }
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    busy.value = false;
+  resetFeedback();
+  draft.value = JSON.parse(JSON.stringify({
+    connections: view.value.workbench.connections,
+    portals: [],
+  }));
+  query.value = "";
+  if (connection === "add") addConnection();
+  else if (connection) editConnectionId.value = connection.id;
+  else editConnectionId.value = draft.value?.connections[0]?.id ?? "";
+  if (connection) {
+    await nextTick();
+    connectionNameInput.value?.focus();
   }
 }
 function closeSettings() {
-  const returnToCard = settingsFromCard;
   const id = editConnectionId.value;
-  settingsFromCard = false;
   draft.value = null;
   resetFeedback();
-  if (returnToCard) {
-    void nextTick(() => {
-      const button = connectionSection.value?.querySelector<HTMLButtonElement>(`[data-connection-id="${CSS.escape(id)}"]`);
-      (button ?? addConnectionButton.value)?.focus();
-    });
-  }
-}
-function editPortal(id: string) {
-  editPortalId.value = id;
-  query.value = "";
+  void nextTick(() => {
+    const button = connectionSection.value?.querySelector<HTMLButtonElement>(`[data-connection-id="${CSS.escape(id)}"]`);
+    (button ?? addConnectionButton.value)?.focus();
+  });
 }
 function addConnection() {
   if (!draft.value) return;
   const id = crypto.randomUUID();
-  draft.value.connections.push({ id, client: "atrust", label: "", gateway: "", program: "" });
+  draft.value.connections.push({
+    id,
+    client: "easy_connect",
+    label: "",
+    gateway: "",
+    program: "",
+    account_ids: [],
+    default_account_id: null,
+    ask_each_time: false,
+  });
   editConnectionId.value = id;
 }
-async function addPortal() {
-  if (!draft.value) return;
-  const id = crypto.randomUUID();
-  draft.value.portals.push({
-    id, name: "", target_kind: "url", target: "", connection_id: draft.value.connections[0]?.id ?? "",
-    account_ids: [], default_account_id: null, ask_each_time: false, auto_submit: false,
-  });
-  editPortal(id);
-  await nextTick();
-  portalNameInput.value?.focus();
-}
-function removePortal() {
-  if (!draft.value) return;
-  draft.value.portals = draft.value.portals.filter((item) => item.id !== editPortalId.value);
-  editPortal(draft.value.portals[0]?.id ?? "");
-}
 function removeConnection() {
-  if (!draft.value || connectionInUse.value) return;
+  if (!draft.value) return;
   draft.value.connections = draft.value.connections.filter((item) => item.id !== editConnectionId.value);
   editConnectionId.value = draft.value.connections[0]?.id ?? "";
 }
-function toggleAccount(portal: VpnPortal, id: string) {
-  if (portal.account_ids.includes(id)) {
-    portal.account_ids = portal.account_ids.filter((item) => item !== id);
-    if (portal.default_account_id === id) portal.default_account_id = null;
+function toggleAccount(connection: VpnConnection, id: string) {
+  if (!connection.account_ids) connection.account_ids = [];
+  if (connection.account_ids.includes(id)) {
+    connection.account_ids = connection.account_ids.filter((item) => item !== id);
+    if (connection.default_account_id === id) connection.default_account_id = null;
   } else if (accountMap.value.has(id)) {
-    portal.account_ids.push(id);
+    connection.account_ids.push(id);
   }
-}
-function validWebTarget(target: string) {
-  if (!target.startsWith("https://")) return false;
-  try {
-    const url = new URL(target);
-    return !!url.hostname && !url.username && !url.password;
-  } catch { return false; }
 }
 async function save() {
   if (!view.value || !draft.value || saving.value) return;
   resetFeedback();
   const missingName = draft.value.connections.find((item) => !item.label.trim());
   if (missingName) {
-    settingsTab.value = "connections";
     editConnectionId.value = missingName.id;
     error.value = "请填写连接名称。";
     return;
   }
-  for (const item of draft.value.portals) {
-    const missingConnection = !draft.value.connections.some((conn) => conn.id === item.connection_id);
-    const invalid = !item.name.trim() ? "请填写入口名称。" : missingConnection ? "请为入口选择一条连接。"
-      : item.target_kind === "url" ? (validWebTarget(item.target.trim()) ? "" : "请输入完整的 HTTPS 地址，不要在地址中填写账号或密码。")
-      : (!item.target.trim() ? "请填写应用名称。" : "");
-    if (invalid) {
-      settingsTab.value = "portals";
-      editPortal(item.id);
-      error.value = invalid;
+  for (const item of draft.value.connections) {
+    if (!item.account_ids) item.account_ids = [];
+    if (item.default_account_id && !item.account_ids.includes(item.default_account_id)) {
+      editConnectionId.value = item.id;
+      error.value = "默认账号必须在已绑定列表中。";
       return;
     }
   }
@@ -408,19 +365,13 @@ async function save() {
   try {
     const workbench = await api.vpnSave({
       connections: draft.value.connections,
-      portals: draft.value.portals.map((item) => ({ ...item, auto_submit: false })),
+      portals: [],
     });
     view.value.workbench = workbench;
     clearRuntimeStatus();
     cardFeedback.value.clear();
-    syncSelection(editPortalId.value);
-    const returnToCard = settingsFromCard;
     closeSettings();
     saveNotice.value = "VPN 设置已保存。";
-    if (!returnToCard) {
-      await nextTick();
-      portalList.value?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
-    }
   } catch (err) {
     error.value = `保存 VPN 设置失败：${String(err)}`;
   } finally {
@@ -443,78 +394,6 @@ async function pickProgram(connection: VpnConnection) {
     error.value = `打开文件选择框失败：${String(err)}`;
   }
 }
-async function startConnection(portal: VpnPortal, accountId: string | null) {
-  clearRuntimeStatus();
-  cardFeedback.value.delete(portal.connection_id);
-  const started = await api.vpnConnect(portal.connection_id);
-  if (disposed || !started.started) {
-    await api.vpnCancel(started.session_id);
-    if (!disposed) error.value = started.message;
-    return;
-  }
-  pending.value = { portal, sessionId: started.session_id, accountId, message: started.message };
-}
-async function openPortal(explicitSwitch = false) {
-  const portal = selected.value;
-  if (!portal || !view.value?.windows || workbenchBusy.value || pending.value || askAccount.value) return;
-  resetFeedback();
-  busy.value = true;
-  try {
-    const plan = await api.vpnPlan(portal.id, false, explicitSwitch);
-    if (disposed) return;
-    if (plan === "DefaultUnavailable") {
-      error.value = "默认账号已失效。请选择其他账号，或在入口设置中更改默认账号。";
-    } else if (plan === "Ask") {
-      askAccount.value = true;
-    } else if (plan === "NoAccount") {
-      await startConnection(portal, null);
-    } else {
-      const match = plan.match(/^UseAccount\("([^"]+)"\)$/);
-      if (!match) throw new Error("无法准备访问，请重试。");
-      await startConnection(portal, match[1]);
-    }
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-async function connectAs(id: string) {
-  const portal = selected.value;
-  if (!portal || workbenchBusy.value || !askAccount.value || !selectableAccounts.value.some((item) => item.id === id)) return;
-  resetFeedback();
-  busy.value = true;
-  try { await startConnection(portal, id); } catch (err) { error.value = String(err); } finally { busy.value = false; }
-}
-async function finish() {
-  const current = pending.value;
-  if (!current || workbenchBusy.value) return;
-  busy.value = true;
-  error.value = "";
-  try {
-    await api.vpnFinishOpen(current.sessionId);
-    if (disposed) return;
-    if (current.portal.target_kind === "url") await openUrl(current.portal.target);
-    pending.value = null;
-    message.value = current.portal.target_kind === "url" ? "已请求浏览器打开目标网页。" : "请手动打开本机应用。";
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-async function cancel() {
-  if (workbenchBusy.value) return;
-  busy.value = true;
-  try {
-    await abandonPending();
-    resetFeedback();
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    busy.value = false;
-  }
-}
 </script>
 
 <template>
@@ -522,15 +401,15 @@ async function cancel() {
     <div class="vpn-content">
       <header class="vpn-header">
         <div>
-          <div class="vpn-eyebrow">SEALBOX / ACCESS</div>
-          <h1>VPN <span>{{ draft ? '入口设置' : '访问工作台' }}</span></h1>
-          <p>{{ draft ? '管理连接和访问入口，并绑定密码库里的 VPN 账号。' : '管理已保存的 VPN 连接，或通过访问入口打开网站和应用。' }}</p>
+          <div class="vpn-eyebrow">SEALBOX / VPN</div>
+          <h1>VPN <span>{{ draft ? '连接设置' : '连接管理' }}</span></h1>
+          <p>{{ draft ? '配置客户端、地址，并绑定密码库里的 VPN 账号。' : '管理已保存的 VPN 连接，一键连接或断开。' }}</p>
         </div>
         <button v-if="draft" class="btn vpn-button" type="button" :disabled="saving" @click="closeSettings">
-          <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.back" /></svg>{{ dirty ? '放弃修改并返回' : '返回访问' }}
+          <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.back" /></svg>{{ dirty ? '放弃修改并返回' : '返回' }}
         </button>
         <button v-else class="btn vpn-button" type="button" :disabled="!view || workbenchBusy" @click="openSettings()">
-          <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.gear" /></svg>入口设置
+          <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.gear" /></svg>连接设置
         </button>
       </header>
 
@@ -543,95 +422,73 @@ async function cancel() {
       <template v-else-if="draft">
         <div class="vpn-settings-toolbar">
           <div class="vpn-settings-bar">
-            <div class="vpn-tabs" aria-label="设置分类">
-              <button type="button" :aria-pressed="settingsTab === 'portals'" :disabled="saving" @click="settingsTab = 'portals'">访问入口 <span>{{ draft.portals.length }}</span></button>
-              <button type="button" :aria-pressed="settingsTab === 'connections'" :disabled="saving" @click="settingsTab = 'connections'">VPN 连接 <span>{{ draft.connections.length }}</span></button>
+            <strong>VPN 连接 <span class="vpn-muted">{{ draft.connections.length }}</span></strong>
+            <div class="vpn-actions">
+              <button class="btn vpn-button" type="button" :disabled="saving" @click="addConnection">
+                <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.plus" /></svg>添加连接
+              </button>
+              <button class="btn primary vpn-button" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '正在保存…' : '保存并返回' }}</button>
             </div>
-            <button class="btn primary vpn-button" type="button" :disabled="saving || !dirty" @click="save">{{ saving ? '正在保存…' : '保存并返回' }}</button>
           </div>
           <p v-if="error" class="vpn-notice vpn-warning" role="alert">{{ error }}</p>
         </div>
         <fieldset class="vpn-editor" :disabled="saving">
           <div class="vpn-grid vpn-grid-settings">
-            <section v-if="settingsTab === 'portals'" class="vpn-panel" aria-label="访问入口列表">
-              <header class="vpn-panel-head"><h2>访问入口</h2><button class="btn vpn-button" type="button" @click="addPortal"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.plus" /></svg>添加入口</button></header>
-              <div v-if="draft.portals.length" class="vpn-list">
-                <button v-for="item in draft.portals" :key="item.id" type="button" class="vpn-row" :aria-pressed="editPortalId === item.id" @click="editPortal(item.id)">
-                  <span class="vpn-tile"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[item.target_kind === 'url' ? 'web' : 'app']" /></svg></span>
-                  <span class="vpn-row-text"><strong>{{ item.name || '新入口' }}</strong><small>{{ item.target || '尚未填写目标' }}</small></span>
-                </button>
-              </div>
-              <p v-else class="vpn-list-empty">还没有访问入口。</p>
-            </section>
-            <section v-else class="vpn-panel" aria-label="VPN 连接列表">
-              <header class="vpn-panel-head"><h2>VPN 连接</h2><button class="btn vpn-button" type="button" @click="addConnection"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.plus" /></svg>添加连接</button></header>
+            <section class="vpn-panel" aria-label="VPN 连接列表">
               <div v-if="draft.connections.length" class="vpn-list">
                 <button v-for="item in draft.connections" :key="item.id" type="button" class="vpn-row" :aria-pressed="editConnectionId === item.id" @click="editConnectionId = item.id">
                   <span class="vpn-tile"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.shield" /></svg></span>
                   <span class="vpn-row-text"><strong>{{ item.label || '新连接' }}</strong><small>{{ clientLabel(item.client) }}</small></span>
                 </button>
               </div>
-              <p v-else class="vpn-list-empty">添加连接后，就能在访问入口中选用它。</p>
+              <p v-else class="vpn-list-empty">还没有连接。</p>
             </section>
 
-            <section v-if="settingsTab === 'portals' && editingPortal" class="vpn-panel">
-              <header class="vpn-panel-head"><h2>编辑入口</h2><button class="btn danger vpn-button" type="button" @click="removePortal">移除入口</button></header>
+            <section v-if="editingConnection" class="vpn-panel">
+              <header class="vpn-panel-head"><h2>编辑连接</h2><button class="btn danger vpn-button" type="button" @click="removeConnection">移除连接</button></header>
               <div class="vpn-form">
-                <label class="vpn-field">入口名称<input ref="portalNameInput" v-model="editingPortal.name" placeholder="例如：公司 ERP" /></label>
-                <div class="vpn-form-row">
-                  <label class="vpn-field">目标类型<select v-model="editingPortal.target_kind"><option value="url">网页</option><option value="app">本机应用</option></select></label>
-                  <label class="vpn-field">{{ editingPortal.target_kind === 'url' ? '目标网址' : '应用名称' }}<input v-model="editingPortal.target" :placeholder="editingPortal.target_kind === 'url' ? 'https://erp.example.com' : '例如：远程桌面'" /></label>
-                </div>
-                <label class="vpn-field">VPN 连接<select v-model="editingPortal.connection_id"><option value="">请选择连接</option><option v-for="item in draft.connections" :key="item.id" :value="item.id">{{ item.label || '新连接' }} · {{ clientLabel(item.client) }}</option></select></label>
-                <p v-if="!draft.connections.length" class="vpn-muted">还没有连接。<button class="vpn-link" type="button" @click="settingsTab = 'connections'">去添加</button></p>
+                <label class="vpn-field">连接名称<input ref="connectionNameInput" v-model="editingConnection.label" placeholder="例如：徐矿集团VPN" /></label>
+                <label class="vpn-field">VPN 客户端<select v-model="editingConnection.client"><option v-for="client in clients" :key="client.id" :value="client.id">{{ client.label }}</option></select></label>
+                <label class="vpn-field">{{ gatewayLabel(editingConnection.client) }}
+                  <input v-model="editingConnection.gateway" :placeholder="editingConnection.client === 'open_vpn_connect' ? '已导入配置的准确名称或 ID' : '例如：vpn.xkjt.com'" spellcheck="false" />
+                </label>
+                <p class="vpn-muted">{{ connectionNote(editingConnection) }}</p>
+                <label class="vpn-field">客户端程序（可选）
+                  <span class="vpn-path">
+                    <input v-model="editingConnection.program" placeholder="留空则自动检测" spellcheck="false" />
+                    <button class="btn vpn-button" type="button" @click="pickProgram(editingConnection)">浏览</button>
+                    <button v-if="editingConnection.program.trim()" class="btn vpn-button" type="button" @click="editingConnection.program = ''">清除</button>
+                  </span>
+                </label>
+                <p class="vpn-muted">{{ connectionProgramNote(editingConnection) }}</p>
                 <div class="vpn-account-editor">
-                  <h3>绑定 VPN 账号 <span class="vpn-pill">已选 {{ editingPortal.account_ids.length }}</span></h3>
-                  <p class="vpn-muted">从密码库选择一个或多个账号。这里只保存绑定，不会自动输入密码。</p>
+                  <h3>绑定 VPN 账号 <span class="vpn-pill">已选 {{ editingConnection.account_ids.length }}</span></h3>
+                  <p class="vpn-muted">从密码库选择账号。连接时用这里的账号自动登录，密码不会写入 VPN 设置。</p>
                   <template v-if="accounts.length">
                     <input v-model="query" type="search" aria-label="搜索 VPN 账号" placeholder="搜索标题或账号" />
                     <div v-if="filteredAccounts.length" class="vpn-account-list">
                       <label v-for="account in filteredAccounts" :key="account.id" class="vpn-check-row">
-                        <input type="checkbox" :checked="editingPortal.account_ids.includes(account.id)" @change="toggleAccount(editingPortal, account.id)" />
+                        <input type="checkbox" :checked="editingConnection.account_ids.includes(account.id)" @change="toggleAccount(editingConnection, account.id)" />
                         <span><strong>{{ account.title }}</strong><small v-if="account.account">{{ account.account }}</small></span>
                       </label>
                     </div>
                     <p v-else class="vpn-muted">没有匹配的 VPN 账号。</p>
                   </template>
-                  <p v-else class="vpn-notice">还没有 VPN 账号。请先在密码库里新建「VPN」条目，或不绑定账号，直接在客户端登录。</p>
-                  <div v-for="id in editingPortal.account_ids.filter((id) => !accountMap.has(id))" :key="id" class="vpn-invalid">
-                    <span>{{ accountTitle(id) }}</span><button class="vpn-link" type="button" @click="toggleAccount(editingPortal, id)">移除</button>
+                  <p v-else class="vpn-notice">还没有 VPN 账号。请先在密码库新建「VPN」条目。</p>
+                  <div v-for="id in editingConnection.account_ids.filter((id) => !accountMap.has(id))" :key="id" class="vpn-invalid">
+                    <span>{{ accountTitle(id) }}</span><button class="vpn-link" type="button" @click="toggleAccount(editingConnection, id)">移除</button>
                   </div>
-                  <div v-if="editingPortal.account_ids.length" class="vpn-account-options">
-                    <label class="vpn-field">默认账号<select v-model="editingPortal.default_account_id" :disabled="editingPortal.ask_each_time"><option :value="null">不指定</option><option v-for="id in editingPortal.account_ids" :key="id" :value="id" :disabled="!accountMap.has(id)">{{ accountTitle(id) }}</option></select></label>
-                    <label class="vpn-toggle"><input v-model="editingPortal.ask_each_time" type="checkbox" /> 多个账号时每次询问</label>
+                  <div v-if="editingConnection.account_ids.length" class="vpn-account-options">
+                    <label class="vpn-field">默认账号<select v-model="editingConnection.default_account_id" :disabled="editingConnection.ask_each_time"><option :value="null">不指定</option><option v-for="id in editingConnection.account_ids" :key="id" :value="id" :disabled="!accountMap.has(id)">{{ accountTitle(id) }}</option></select></label>
+                    <label class="vpn-toggle"><input v-model="editingConnection.ask_each_time" type="checkbox" :disabled="editingConnection.account_ids.length <= 1" /> 多个账号时每次询问</label>
                   </div>
                 </div>
               </div>
             </section>
-            <section v-else-if="settingsTab === 'connections' && editingConnection" class="vpn-panel">
-              <header class="vpn-panel-head"><h2>编辑连接</h2><button class="btn danger vpn-button" type="button" :disabled="connectionInUse" @click="removeConnection">移除连接</button></header>
-              <div class="vpn-form">
-                <label class="vpn-field">连接名称<input ref="connectionNameInput" v-model="editingConnection.label" placeholder="例如：办公 VPN" /></label>
-                <label class="vpn-field">VPN 客户端<select v-model="editingConnection.client"><option v-for="client in clients" :key="client.id" :value="client.id">{{ client.label }}</option></select></label>
-                <label class="vpn-field">{{ gatewayLabel(editingConnection.client) }}（可选）
-                  <input v-model="editingConnection.gateway" :placeholder="editingConnection.client === 'open_vpn_connect' ? '已导入配置的准确名称或 ID' : '网关地址或配置名，仅供参考'" aria-describedby="vpn-gateway-note" spellcheck="false" />
-                </label>
-                <p id="vpn-gateway-note" class="vpn-notice">{{ connectionNote(editingConnection) }}</p>
-                <label class="vpn-field">客户端程序（可选）
-                  <span class="vpn-path">
-                    <input v-model="editingConnection.program" placeholder="留空则自动检测" aria-describedby="vpn-program-note" spellcheck="false" />
-                    <button class="btn vpn-button" type="button" @click="pickProgram(editingConnection)">浏览</button>
-                    <button v-if="editingConnection.program.trim()" class="btn vpn-button" type="button" @click="editingConnection.program = ''">清除</button>
-                  </span>
-                </label>
-                <p id="vpn-program-note" class="vpn-notice">{{ connectionProgramNote(editingConnection) }}</p>
-                <p v-if="connectionInUse" class="vpn-muted">该连接正在被入口使用，请先调整入口绑定。</p>
-              </div>
-            </section>
             <section v-else class="vpn-panel vpn-empty">
-              <h2>{{ settingsTab === 'portals' ? '配置访问入口' : '配置 VPN 连接' }}</h2>
-              <p>{{ settingsTab === 'portals' ? '设置要访问的目标、VPN 连接和绑定账号。' : '选择客户端。多个访问入口可以共用一条连接。' }}</p>
-              <button class="btn primary vpn-button" type="button" @click="settingsTab === 'portals' ? addPortal() : addConnection()">{{ settingsTab === 'portals' ? '添加入口' : '添加连接' }}</button>
+              <h2>配置 VPN 连接</h2>
+              <p>选择客户端、填写地址，并绑定密码库账号。</p>
+              <button class="btn primary vpn-button" type="button" @click="addConnection">添加连接</button>
             </section>
           </div>
         </fieldset>
@@ -640,6 +497,20 @@ async function cancel() {
       <template v-else>
         <p v-if="!view.windows" class="vpn-notice">此平台可以管理 VPN 设置，暂不支持唤起客户端。</p>
         <p v-if="saveNotice" class="vpn-notice vpn-success" role="status">{{ saveNotice }}</p>
+        <div v-if="askAccount && askConnection" class="vpn-notice vpn-choices" role="dialog" aria-label="选择账号">
+          <strong>选择「{{ askConnection.label }}」本次登录账号</strong>
+          <button
+            v-for="id in askConnection.account_ids.filter((item) => accountMap.has(item))"
+            :key="id"
+            class="btn vpn-button vpn-account-choice"
+            type="button"
+            :disabled="workbenchBusy"
+            @click="connectWithAccount(askConnection, id)"
+          >
+            {{ accountTitle(id) }}<small v-if="accountMap.get(id)?.account">{{ accountMap.get(id)?.account }}</small>
+          </button>
+          <button class="btn vpn-button" type="button" :disabled="workbenchBusy" @click="askAccount = false; askConnection = null">取消</button>
+        </div>
         <section ref="connectionSection" class="vpn-connections" aria-labelledby="vpn-connections-heading">
           <header class="vpn-connections-head">
             <h2 id="vpn-connections-heading">VPN 连接</h2>
@@ -647,10 +518,8 @@ async function cancel() {
               <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.plus" /></svg>添加连接
             </button>
           </header>
-          <p v-if="!connectionCards.length" class="vpn-panel vpn-list-empty">还没有保存的连接。</p>
+          <p v-if="!connectionCards.length" class="vpn-panel vpn-list-empty">还没有保存的连接。添加一条后即可从这里连接。</p>
           <template v-else>
-            <p v-if="view.windows" class="vpn-muted vpn-card-help">支持官方接口时可断开隧道。关闭客户端仅结束 Sealbox 管理的进程，隧道状态仍需确认。</p>
-            <p v-if="pending || askAccount" class="vpn-notice">完成或取消下方的访问流程后，即可操作连接。</p>
             <p v-if="runtimeFailed" class="vpn-notice vpn-warning" role="status">暂时无法读取连接状态，将自动重试。</p>
             <div class="vpn-connection-grid">
               <article v-for="{ connection, status, feedback, activeAction } in connectionCards" :key="connection.id" class="vpn-panel vpn-connection-card" :aria-label="connection.label">
@@ -662,83 +531,23 @@ async function cancel() {
                 <dl class="vpn-connection-fields">
                   <dt>客户端</dt><dd>{{ clientLabel(connection.client) }}</dd>
                   <dt>{{ gatewayLabel(connection.client) }}</dt><dd>{{ connection.gateway || '未设置' }}</dd>
-                  <dt>连接方式</dt><dd>{{ connection.client === 'tailscale' ? '沿用当前登录，本机共用' : connection.client === 'open_vpn_connect' ? '按客户端提示操作' : '在客户端手动确认' }}</dd>
-                  <dt>访问入口</dt><dd>{{ usedConnectionIds.has(connection.id) ? '已绑定' : '未绑定' }}</dd>
+                  <dt>账号</dt><dd>{{ accountTitleForConnection(connection) }}</dd>
                 </dl>
                 <p v-if="status?.message" class="vpn-muted vpn-connection-message">{{ status.message }}</p>
-                <p v-else-if="runtimeStatuses && !status" class="vpn-muted vpn-connection-message">暂未返回此连接的状态。</p>
                 <p v-if="feedback" class="vpn-notice" :class="feedback.failed ? 'vpn-warning' : 'vpn-success'" :role="feedback.failed ? 'alert' : 'status'">{{ feedback.message }}</p>
                 <footer class="vpn-connection-actions">
                   <div class="vpn-actions">
                     <button class="btn vpn-button" type="button" :data-connection-id="connection.id" :disabled="cardsBlocked" @click="openSettings(connection)">编辑</button>
-                    <button class="btn danger vpn-button" type="button" :disabled="!cardActionEnabled(connection.id, 'delete')" :title="usedConnectionIds.has(connection.id) ? '请先调整使用此连接的入口绑定' : undefined" @click="runCardAction(connection, 'delete')">{{ activeAction === 'delete' ? connectionActions.delete.pending : connectionActions.delete.label }}</button>
+                    <button class="btn danger vpn-button" type="button" :disabled="!cardActionEnabled(connection.id, 'delete')" @click="runCardAction(connection, 'delete')">{{ activeAction === 'delete' ? connectionActions.delete.pending : connectionActions.delete.label }}</button>
                   </div>
                   <div v-if="view.windows" class="vpn-actions">
-                    <button v-for="action in runtimeActions" :key="action" class="btn vpn-button" :class="{ primary: action !== 'close' && cardActionEnabled(connection.id, action) }" type="button" :disabled="!cardActionEnabled(connection.id, action)" @click="runCardAction(connection, action)">{{ activeAction === action ? connectionActions[action].pending : connectionActions[action].label }}</button>
+                    <button v-for="action in runtimeActions" :key="action" class="btn vpn-button" :class="{ primary: action === 'connect' && cardActionEnabled(connection.id, action) }" type="button" :disabled="!cardActionEnabled(connection.id, action)" @click="runCardAction(connection, action)">{{ activeAction === action ? connectionActions[action].pending : connectionActions[action].label }}</button>
                   </div>
                 </footer>
               </article>
             </div>
           </template>
         </section>
-        <div class="vpn-grid">
-          <section class="vpn-panel" aria-label="访问入口">
-            <header class="vpn-panel-head"><h2>访问入口</h2><span class="vpn-muted">{{ view.workbench.portals.length }} 个入口</span></header>
-            <div v-if="view.workbench.portals.length" ref="portalList" class="vpn-list">
-              <button v-for="portal in view.workbench.portals" :key="portal.id" type="button" class="vpn-row" :aria-pressed="portal.id === selectedId" :disabled="workbenchBusy" @click="selectPortal(portal.id)">
-                <span class="vpn-tile" :class="{ 'vpn-tile-app': portal.target_kind === 'app' }"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[portal.target_kind === 'url' ? 'web' : 'app']" /></svg></span>
-                <span class="vpn-row-text"><strong>{{ portal.name }}</strong><small>{{ clientLabel(connectionFor(portal)?.client) }} · {{ targetLabel(portal) }}</small></span>
-                <span class="vpn-pill vpn-row-status" :class="{ 'vpn-pill-warn': accountSummary(portal) === '默认账号失效' }">{{ accountSummary(portal) }}</span>
-              </button>
-            </div>
-            <p v-else class="vpn-list-empty">还没有访问入口。添加一条连接和入口后，就可以从这里发起访问。</p>
-            <footer class="vpn-panel-foot"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.shield" /></svg>账号保存在密码库，密码不会传给客户端。</footer>
-          </section>
-
-          <section v-if="selected" class="vpn-panel" aria-label="访问详情">
-            <header class="vpn-panel-head"><h2>访问详情</h2><span class="vpn-pill">{{ clientLabel(selectedConnection?.client) }}</span></header>
-            <div class="vpn-detail">
-              <div class="vpn-detail-head">
-                <span class="vpn-tile" :class="{ 'vpn-tile-app': selected.target_kind === 'app' }"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[selected.target_kind === 'url' ? 'web' : 'app']" /></svg></span>
-                <div class="vpn-row-text"><h3>{{ selected.name }}</h3><small :title="selected.target">{{ selected.target }}</small></div>
-                <button class="btn primary vpn-button" type="button" :disabled="workbenchBusy || !!pending || askAccount || !view.windows" @click="openPortal()">{{ message ? '再次访问' : '访问' }}<svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.arrow" /></svg></button>
-              </div>
-              <div class="vpn-binding">
-                <svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.key" /></svg>
-                <div class="vpn-row-text">
-                  <strong>{{ pending?.accountId ? accountTitle(pending.accountId) : selected.account_ids.length ? '已绑定 VPN 账号' : '未绑定 VPN 账号' }}</strong>
-                  <small>{{ pending?.accountId ? '本次选择仅供登录时参考' : !selected.ask_each_time && selected.default_account_id ? `默认账号 · ${accountTitle(selected.default_account_id)}` : selected.account_ids.length > 1 ? `${selected.account_ids.length} 个账号 · 访问时选择` : selected.account_ids.length === 1 ? accountTitle(selected.account_ids[0]) : '使用客户端自己的登录设置' }}</small>
-                </div>
-              </div>
-              <p v-if="error" class="vpn-notice vpn-warning" role="alert">{{ error }}</p>
-              <div v-if="askAccount" class="vpn-notice vpn-choices">
-                <strong>选择本次登录的参考账号</strong>
-                <button v-for="account in selectableAccounts" :key="account.id" class="btn vpn-button vpn-account-choice" type="button" :disabled="busy" @click="connectAs(account.id)">{{ account.title }}<small v-if="account.account">{{ account.account }}</small></button>
-              </div>
-              <div v-else-if="pending" class="vpn-notice" role="status">
-                {{ pending.message || '请确认 VPN 已连接，再继续访问。' }}
-              </div>
-              <div v-else-if="message" class="vpn-notice vpn-success" role="status">{{ message }}</div>
-              <div v-else-if="busy" class="vpn-notice" role="status">正在准备 VPN 连接…</div>
-              <div v-else class="vpn-notice" :class="{ 'vpn-warning': clientMissing }"><strong>{{ clientMissing ? '未找到客户端' : '等待访问' }}</strong><p>{{ clientMissing ? '默认安装路径里没有这个程序。打开入口设置，在对应连接里指定客户端程序。' : '确认 VPN 已连接后，即可继续访问目标。' }}</p></div>
-              <ol class="vpn-steps">
-                <li v-for="(label, index) in steps" :key="label" :class="{ 'vpn-step-done': index < step && !(index === 2 && selected.target_kind === 'app'), 'vpn-step-active': index === step || (step === 3 && index === 2 && selected.target_kind === 'app') }">
-                  <span>{{ index < step && !(index === 2 && selected.target_kind === 'app') ? '✓' : index + 1 }}</span>{{ label }}
-                </li>
-              </ol>
-              <div v-if="pending || askAccount || (canChooseOther && view.windows)" class="vpn-actions">
-                <button v-if="pending" class="btn primary vpn-button" type="button" :disabled="workbenchBusy" @click="finish">{{ selected.target_kind === 'app' ? '确认已连接' : '已连接，打开网页' }}</button>
-                <button v-if="pending || askAccount" class="btn vpn-button" type="button" :disabled="workbenchBusy" @click="cancel">取消</button>
-                <button v-else class="btn vpn-button" type="button" :disabled="workbenchBusy" @click="openPortal(true)">选择其他账号</button>
-              </div>
-            </div>
-          </section>
-          <section v-else class="vpn-panel vpn-empty">
-            <span class="vpn-tile"><svg class="vpn-icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.shield" /></svg></span>
-            <h2>还没有访问入口</h2><p>先添加 VPN 连接，再配置要访问的网站或应用。</p>
-            <button class="btn primary vpn-button" type="button" :disabled="workbenchBusy" @click="openSettings()">配置第一个入口</button>
-          </section>
-        </div>
       </template>
     </div>
   </div>

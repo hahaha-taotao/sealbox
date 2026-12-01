@@ -6,6 +6,9 @@ export interface VpnConnection {
   label: string;
   gateway: string;
   program: string;
+  account_ids: string[];
+  default_account_id: string | null;
+  ask_each_time: boolean;
 }
 export interface VpnPortal {
   id: string;
@@ -574,7 +577,8 @@ export const api = {
   status: () => invoke<Status>("get_status"),
   vpnGet: () => invoke<VpnDeskView>("vpn_workbench_get"),
   vpnSave: (workbench: VpnWorkbench) => invoke<VpnWorkbench>("vpn_workbench_save", { workbench }),
-  vpnConnect: (connectionId: string) => invoke<VpnConnectResult>("vpn_connect", { connectionId }),
+  vpnConnect: (connectionId: string, accountId: string | null = null) =>
+    invoke<VpnConnectResult>("vpn_connect", { connectionId, accountId }),
   vpnRuntimeStatus: () => invoke<VpnRuntimeStatus[]>("vpn_runtime_status"),
   vpnDisconnect: (connectionId: string) => invoke<void>("vpn_disconnect", { connectionId }),
   vpnCloseClient: (connectionId: string) => invoke<void>("vpn_close_client", { connectionId }),
