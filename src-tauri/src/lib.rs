@@ -24,6 +24,8 @@ pub mod secure_store;
 pub mod transfer;
 pub mod zoomkey;
 pub mod vpn_desk;
+#[cfg(windows)]
+mod vpn_native;
 
 use commands::AppState;
 use tauri::menu::{Menu, MenuItem};

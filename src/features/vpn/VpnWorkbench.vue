@@ -107,6 +107,9 @@ function accountTitleForConnection(connection: VpnConnection) {
   }
   return `${connection.account_ids.length} 个账号`;
 }
+function canUseVault(client?: VpnConnection["client"]) {
+  return client === "atrust" || client === "easy_connect";
+}
 function connectionNote(connection: VpnConnection) {
   if (connection.client === "open_vpn_connect") {
     return "填写已导入配置的准确名称或 ID。";
@@ -114,7 +117,10 @@ function connectionNote(connection: VpnConnection) {
   if (connection.client === "tailscale") {
     return "Tailscale 沿用当前登录；多张卡片共用本机隧道。";
   }
-  return "填写 VPN 地址或网关，连接时会尝试自动登录。";
+  if (canUseVault(connection.client)) {
+    return "填写 HTTPS 网关。确认官方客户端的网关和登录表单后，才会填写并提交一次；无法确认时请手动登录。";
+  }
+  return "填写 VPN 地址或网关，并在客户端确认连接。";
 }
 function connectionProgramNote(connection: VpnConnection) {
   if (!view.value?.windows) return "此平台不启动 VPN 客户端。";
@@ -179,7 +185,9 @@ function cardActionEnabled(id: string, action: ConnectionAction) {
   const status = runtimeStatuses.value?.get(id);
   if (action === "disconnect") return status?.can_disconnect === true;
   if (action === "close") return status?.can_close === true;
-  return !status || status.state === "disconnected" || status.state === "unknown";
+  const client = store.value?.connections.find((item) => item.id === id)?.client;
+  return !status || status.state === "disconnected" || status.state === "unknown" ||
+    (status.state === "client_running" && canUseVault(client));
 }
 async function runCardAction(connection: VpnConnection, action: ConnectionAction) {
   if (!view.value || !cardActionEnabled(connection.id, action)) return;
@@ -192,17 +200,13 @@ async function runCardAction(connection: VpnConnection, action: ConnectionAction
   try {
     switch (action) {
       case "connect": {
-        const picked = (() => {
-          const ids = connection.account_ids ?? [];
-          if (!ids.length) return null as string | null;
-          if (connection.ask_each_time && ids.length > 1) return null;
-          if (!connection.ask_each_time && connection.default_account_id && accountMap.value.has(connection.default_account_id)) {
-            return connection.default_account_id;
-          }
-          const alive = ids.filter((item) => accountMap.value.has(item));
-          return alive.length === 1 ? alive[0] : (connection.default_account_id && accountMap.value.has(connection.default_account_id) ? connection.default_account_id : alive[0] ?? null);
-        })();
-        if ((connection.account_ids?.length ?? 0) > 1 && connection.ask_each_time) {
+        const ids = canUseVault(connection.client) ? connection.account_ids : [];
+        const alive = ids.filter((id) => accountMap.value.has(id));
+        const defaultId = connection.default_account_id;
+        const picked = ids.length === 1
+          ? (alive[0] ?? null)
+          : !connection.ask_each_time && defaultId && alive.includes(defaultId) ? defaultId : null;
+        if (!picked && alive.length > 0) {
           askConnection.value = connection;
           askAccount.value = true;
           cardAction.value = null;
@@ -242,7 +246,7 @@ async function runCardAction(connection: VpnConnection, action: ConnectionAction
     addConnectionButton.value?.focus();
   }
 }
-async function connectWithAccount(connection: VpnConnection | null, accountId: string) {
+async function connectWithAccount(connection: VpnConnection | null, accountId: string | null) {
   if (!connection) return;
   askAccount.value = false;
   askConnection.value = null;
@@ -463,7 +467,7 @@ async function pickProgram(connection: VpnConnection) {
                 <p class="vpn-muted">{{ connectionProgramNote(editingConnection) }}</p>
                 <div class="vpn-account-editor">
                   <h3>绑定 VPN 账号 <span class="vpn-pill">已选 {{ editingConnection.account_ids.length }}</span></h3>
-                  <p class="vpn-muted">从密码库选择账号。连接时用这里的账号自动登录，密码不会写入 VPN 设置。</p>
+                  <p class="vpn-muted">{{ canUseVault(editingConnection.client) ? '仅在确认网关和登录表单后使用所选账号。密码不会写入 VPN 设置。' : '此客户端的认证在客户端内完成，不使用这里的密码库账号。' }}</p>
                   <template v-if="accounts.length">
                     <input v-model="query" type="search" aria-label="搜索 VPN 账号" placeholder="搜索标题或账号" />
                     <div v-if="filteredAccounts.length" class="vpn-account-list">
@@ -509,6 +513,7 @@ async function pickProgram(connection: VpnConnection) {
           >
             {{ accountTitle(id) }}<small v-if="accountMap.get(id)?.account">{{ accountMap.get(id)?.account }}</small>
           </button>
+          <button class="btn vpn-button" type="button" :disabled="workbenchBusy" @click="connectWithAccount(askConnection, null)">手动登录</button>
           <button class="btn vpn-button" type="button" :disabled="workbenchBusy" @click="askAccount = false; askConnection = null">取消</button>
         </div>
         <section ref="connectionSection" class="vpn-connections" aria-labelledby="vpn-connections-heading">
@@ -542,6 +547,7 @@ async function pickProgram(connection: VpnConnection) {
                   </div>
                   <div v-if="view.windows" class="vpn-actions">
                     <button v-for="action in runtimeActions" :key="action" class="btn vpn-button" :class="{ primary: action === 'connect' && cardActionEnabled(connection.id, action) }" type="button" :disabled="!cardActionEnabled(connection.id, action)" @click="runCardAction(connection, action)">{{ activeAction === action ? connectionActions[action].pending : connectionActions[action].label }}</button>
+                    <button v-if="canUseVault(connection.client) && connection.account_ids.length" class="btn vpn-button" type="button" :disabled="!cardActionEnabled(connection.id, 'connect')" @click="connectWithAccount(connection, null)">手动登录</button>
                   </div>
                 </footer>
               </article>

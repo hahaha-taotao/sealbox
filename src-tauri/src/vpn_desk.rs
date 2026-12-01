@@ -208,10 +208,22 @@ pub async fn vpn_connect(
     connection_id: String,
     account_id: Option<String>,
 ) -> Result<VpnConnectResult, String> {
-    let connection = saved_connection(&state, &connection_id)?;
-    let credentials = match account_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(load_vpn_credentials(&state, id)?),
-        None => None,
+    let account_id = account_id.filter(|id| !id.trim().is_empty());
+    let (connection, _generation) = {
+        let mut session = lock_session(&state.session);
+        session.require_unlocked().map_err(map_err)?;
+        let connection = load_workbench(session.vault().map_err(map_err)?)
+            .connections
+            .into_iter()
+            .find(|item| item.id == connection_id)
+            .ok_or("找不到 VPN 连接")?;
+        if account_id
+            .as_ref()
+            .is_some_and(|id| !connection.account_ids.contains(id))
+        {
+            return Err("所选 VPN 账号未绑定到此连接".into());
+        }
+        (connection, session.generation())
     };
     let session_id = {
         let mut current = CONNECT_SESSION.lock().map_err(|_| "VPN 会话不可用")?;
@@ -220,12 +232,22 @@ pub async fn vpn_connect(
         current.id
     };
     #[cfg(windows)]
-    let result = vpn_worker(move || runtime::connect(&connection, credentials)).await?;
-    #[cfg(not(windows))]
     let result = {
-        let _ = (connection, credentials);
-        Err(UNSUPPORTED_PLATFORM.to_string())
+        let vault = state.session.clone();
+        vpn_worker(move || {
+            let request = account_id.as_deref().map(|account_id| NativeLoginRequest {
+                connection: &connection,
+                account_id,
+                vault: &vault,
+                generation: _generation,
+                session_id,
+            });
+            runtime::connect(&connection, request)
+        })
+        .await?
     };
+    #[cfg(not(windows))]
+    let result = Err(UNSUPPORTED_PLATFORM.to_string());
     let (started, message) = match result {
         Ok(message) => (true, message),
         Err(message) => (false, message),
@@ -237,48 +259,85 @@ pub async fn vpn_connect(
     })
 }
 
-#[derive(Clone)]
-struct VpnCredentials {
-    username: String,
-    password: zeroize::Zeroizing<String>,
+#[cfg(windows)]
+struct NativeLoginRequest<'a> {
+    connection: &'a VpnConnection,
+    account_id: &'a str,
+    vault: &'a Mutex<crate::session::Session>,
+    generation: u64,
+    session_id: u64,
 }
 
-fn load_vpn_credentials(state: &AppState, account_id: &str) -> Result<VpnCredentials, String> {
-    let mut session = lock_session(&state.session);
-    session.require_unlocked().map_err(map_err)?;
-    let dek = *session.dek().map_err(map_err)?;
-    let vault = session.vault().map_err(map_err)?;
-    let entry_account = vault
-        .list_entries(&ListFilter {
-            kind: Some(EntryKind::Vpn),
-            ..Default::default()
-        })
-        .map_err(map_err)?
-        .into_iter()
-        .find(|entry| entry.id == account_id)
-        .and_then(|entry| entry.account)
-        .unwrap_or_default();
-    let payload = vault.get_active_secret(&dek, account_id).map_err(map_err)?;
-    match payload {
-        crate::vault::SecretPayload::Vpn {
-            username,
-            password,
-            ..
-        } => {
-            let username = username
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or(entry_account)
-                .trim()
-                .to_string();
-            if username.is_empty() {
-                return Err("VPN 账号缺少用户名，请在密码库条目里填写账号".into());
-            }
-            Ok(VpnCredentials {
-                username,
-                password: zeroize::Zeroizing::new(password),
-            })
+#[cfg(windows)]
+impl NativeLoginRequest<'_> {
+    fn checked_vault<'a>(
+        &self,
+        session: &'a crate::session::Session,
+    ) -> Result<&'a crate::vault::Vault, String> {
+        if session.generation() != self.generation
+            || !session.is_unlocked()
+            || !CONNECT_SESSION
+                .lock()
+                .is_ok_and(|current| session_may_open(self.session_id, &current, false).is_ok())
+        {
+            return Err("VPN 自动登录请求已失效".into());
         }
-        _ => Err("所选条目不是 VPN 账号".into()),
+        let vault = session.vault().map_err(map_err)?;
+        if !load_workbench(vault)
+            .connections
+            .iter()
+            .any(|item| item == self.connection)
+        {
+            return Err("VPN 连接或绑定账号已更改".into());
+        }
+        Ok(vault)
+    }
+
+    fn current(&self) -> bool {
+        self.checked_vault(&lock_session(self.vault)).is_ok()
+    }
+
+    fn submit(
+        &self,
+        gateway: &crate::vpn_native::Gateway,
+        fill_and_submit: &dyn Fn(&str, &str) -> &'static str,
+    ) -> Result<&'static str, String> {
+        use crate::vault::SecretPayload;
+        use crate::vpn_native::Gateway;
+        // Unlock and read the active entry only after a verified form is found.
+        // No vault or connection lock remains held during cross-process COM calls.
+        let payload = {
+            let session = lock_session(self.vault);
+            let vault = self.checked_vault(&session)?;
+            zeroize::Zeroizing::new(
+                vault
+                    .get_active_secret(session.dek().map_err(map_err)?, self.account_id)
+                    .map_err(|_| "所选 VPN 账号已失效")?,
+            )
+        };
+        let SecretPayload::Vpn {
+            username: Some(user),
+            password,
+            login_url,
+        } = &*payload
+        else {
+            return Err("所选条目不是可用的 VPN 账号或缺少用户名".into());
+        };
+        if user.trim().is_empty()
+            || password.is_empty()
+            || user.contains('\0')
+            || password.contains('\0')
+        {
+            return Err(String::from("所选 VPN 凭据不完整"));
+        }
+        if login_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .is_some_and(|url| Gateway::parse(url).as_ref() != Some(gateway))
+        {
+            return Err("VPN 账号的登录地址与连接网关不匹配".into());
+        }
+        Ok(fill_and_submit(user.trim(), password))
     }
 }
 
@@ -329,7 +388,8 @@ pub fn vpn_finish_open(session_id: u64) -> Result<(), String> {
 
 #[cfg(windows)]
 mod runtime {
-    use super::{VpnConnection, VpnRuntimeState as Status, VpnRuntimeStatus};
+    use super::{NativeLoginRequest, VpnConnection, VpnRuntimeState as Status, VpnRuntimeStatus};
+    use crate::vpn_native::{self, Client, Gateway};
     use sealbox_core::vpn::{candidate_paths, normalize_program_path, VpnClient};
     use serde::Deserialize;
     use std::collections::HashMap;
@@ -456,12 +516,17 @@ mod runtime {
     }
 
     fn launch_gui(program: &Path) -> Result<bool, String> {
+        launch_gui_with_args(program, &[])
+    }
+
+    fn launch_gui_with_args(program: &Path, args: &[&str]) -> Result<bool, String> {
         let mut clients = CLIENTS.lock().map_err(|_| "客户端进程记录不可用")?;
         match gui_state(&mut clients, program) {
             GuiState::Running => Ok(false),
             GuiState::Unknown => Err("无法确认已启动的客户端进程，请在客户端中操作。".into()),
             GuiState::NotTracked => {
                 let child = gui_command(program)
+                    .args(args)
                     .spawn()
                     .map_err(|_| "无法启动客户端程序。")?;
                 clients.insert(program.to_owned(), child);
@@ -746,660 +811,57 @@ mod runtime {
 
     pub(super) fn connect(
         connection: &VpnConnection,
-        credentials: Option<super::VpnCredentials>,
+        request: Option<NativeLoginRequest<'_>>,
     ) -> Result<String, String> {
         match resolve(connection)? {
-            Adapter::Tailscale { cli, gui } => {
-                let _ = credentials;
-                tailscale_connect(&cli, gui.as_deref())
-            }
+            Adapter::Tailscale { cli, gui } => tailscale_connect(&cli, gui.as_deref()),
             Adapter::OpenVpn { program } => {
-                let _ = credentials;
                 openvpn_shortcut(&program, &connection.gateway, true)?;
                 Ok("已向 OpenVPN Connect 请求连接该配置。请在官方客户端完成登录或 MFA 并确认隧道状态。".into())
             }
             Adapter::Manual { program } => {
-                let started = launch_gui(&program)?;
-                let client = connection.client.label();
-                match credentials {
-                    Some(creds) => sangfor_autofill(
-                        connection.client.clone(),
-                        &program,
-                        connection.gateway.trim(),
-                        &creds,
-                        started,
-                    ),
-                    None => Ok(if started {
-                        format!("已启动 {client}。未绑定账号，请在客户端手动登录。")
-                    } else {
-                        format!("{client} 已在运行。未绑定账号，请在客户端手动登录。")
-                    }),
-                }
-            }
-        }
-    }
-
-    fn sangfor_autofill(
-        client: VpnClient,
-        program: &Path,
-        gateway: &str,
-        creds: &super::VpnCredentials,
-        started: bool,
-    ) -> Result<String, String> {
-        let label = client.label();
-        // Best-effort: focus the client, then type username/password via UI Automation.
-        // EasyConnect/aTrust login UIs are Chromium/WebView based and vary by version.
-        match autofill::fill_login(program, gateway, &creds.username, creds.password.as_str()) {
-            Ok(AutofillResult::Submitted) => Ok(format!(
-                "已{}并尝试自动登录 {label}。若出现验证码或 MFA，请在客户端完成。",
-                if started { "启动" } else { "切换到" }
-            )),
-            Ok(AutofillResult::FilledOnly) => Ok(format!(
-                "已填入账号密码，但未能确认点击登录。请在 {label} 中确认。"
-            )),
-            Err(reason) => Err(format!(
-                "{}{label} 后自动登录失败：{reason}。请在客户端手动登录。",
-                if started { "已启动" } else { "已打开" }
-            )),
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum AutofillResult {
-        Submitted,
-        FilledOnly,
-    }
-
-    mod autofill {
-        use super::*;
-        use windows::core::BSTR;
-        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_APARTMENTTHREADED,
-        };
-        use windows::Win32::UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-            IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-            UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ValuePatternId,
-        };
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_ABSOLUTE,
-            MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY,
-        };
-        use windows::Win32::Foundation::{POINT, RECT};
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumChildWindows, EnumWindows, GetClientRect, GetSystemMetrics, GetWindowTextW,
-            GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
-            SW_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
-        };
-
-        pub(super) fn fill_login(
-            program: &Path,
-            gateway: &str,
-            username: &str,
-            password: &str,
-        ) -> Result<AutofillResult, String> {
-            if username.is_empty() && password.is_empty() {
-                return Err("账号和密码都为空".into());
-            }
-            if username.is_empty() {
-                return Err("VPN 账号缺少用户名".into());
-            }
-            let target = wait_for_window(program, Duration::from_secs(12))?;
-            unsafe {
-                let _ = ShowWindow(target, SW_RESTORE);
-                let _ = SetForegroundWindow(target);
-            }
-            // aTrust/EasyConnect 登录页是 WebView，窗口出来后控件还要再等一会。
-            std::thread::sleep(Duration::from_secs(2));
-
-            // Chromium 内嵌页通常没有可用的 UIA 编辑框，优先走坐标点击。
-            if has_chrome_render_child(target) {
-                return chromium_fill(target, gateway, username, password);
-            }
-
-            let filled = unsafe { try_uia_fill(target, gateway, username, password) };
-            match filled {
-                Ok(result) => Ok(result),
-                Err(_) => chromium_fill(target, gateway, username, password),
-            }
-        }
-
-        fn has_chrome_render_child(parent: HWND) -> bool {
-            struct State {
-                found: bool,
-            }
-            unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let state = &mut *(lparam.0 as *mut State);
-                let mut buf = [0u16; 256];
-                let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf);
-                if len > 0 {
-                    let class = String::from_utf16_lossy(&buf[..len as usize]);
-                    if class.contains("Chrome_RenderWidgetHostHWND") {
-                        state.found = true;
-                        return BOOL(0);
+                let login = request.as_ref().and_then(|request| {
+                    let gateway = Gateway::parse(&connection.gateway)?;
+                    if !request.current() {
+                        return None;
                     }
+                    Some((Client::verified(&connection.client, &program)?, gateway))
+                });
+                if request.as_ref().is_some_and(|request| !request.current()) {
+                    return Err("VPN 连接请求已失效".into());
                 }
-                BOOL(1)
-            }
-            let mut state = State { found: false };
-            unsafe {
-                let _ = EnumChildWindows(parent, Some(proc), LPARAM(&mut state as *mut _ as isize));
-            }
-            state.found
-        }
-
-        fn chromium_fill(
-            hwnd: HWND,
-            gateway: &str,
-            username: &str,
-            password: &str,
-        ) -> Result<AutofillResult, String> {
-            // aTrust 登录页在 Chromium 里，UIA 读不到控件。
-            // 真机可用序列：点账号框 → Ctrl+A 输入账号 → Tab → 直接输入密码（不要 Ctrl+A）。
-            // 若 Tab 失败时还 Ctrl+A，会把密码写进账号框——这就是用户遇到的 bug。
-            force_foreground(hwnd)?;
-            let _ = gateway; // 地址通常已由客户端记住；再填会打乱 Tab 顺序。
-
-            click_client_ratio(hwnd, 0.50, 0.48)?;
-            std::thread::sleep(Duration::from_millis(250));
-            tap_vk_with_mod(0x41, 0x11)?;
-            std::thread::sleep(Duration::from_millis(100));
-            type_text(username)?;
-            std::thread::sleep(Duration::from_millis(350));
-
-            // 真机验证：账号框一次 Tab 就到密码框。不要 Ctrl+A。
-            tap_vk(0x09)?;
-            std::thread::sleep(Duration::from_millis(300));
-
-            if !password.is_empty() {
-                type_text(password)?;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-
-            press_enter();
-            std::thread::sleep(Duration::from_millis(250));
-            for (x, y) in [(0.42, 0.68), (0.50, 0.68), (0.42, 0.70)] {
-                click_client_ratio(hwnd, x, y)?;
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            std::thread::sleep(Duration::from_millis(400));
-            Ok(AutofillResult::Submitted)
-        }
-
-        fn force_foreground(hwnd: HWND) -> Result<(), String> {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
-                );
-                if !SetForegroundWindow(hwnd).as_bool() {
-                    click_client_ratio(hwnd, 0.5, 0.2)?;
-                    std::thread::sleep(Duration::from_millis(100));
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
-            Ok(())
-        }
-
-        fn click_client_ratio(hwnd: HWND, rx: f64, ry: f64) -> Result<(), String> {
-            let mut client = RECT::default();
-            unsafe {
-                GetClientRect(hwnd, &mut client).map_err(|_| "无法读取客户端窗口区域")?;
-            }
-            let width = (client.right - client.left).max(1) as f64;
-            let height = (client.bottom - client.top).max(1) as f64;
-            let mut point = POINT {
-                x: (width * rx) as i32,
-                y: (height * ry) as i32,
-            };
-            unsafe {
-                if !ClientToScreen(hwnd, &mut point).as_bool() {
-                    return Err("无法换算屏幕坐标".into());
-                }
-                let _ = SetForegroundWindow(hwnd);
-            }
-            move_click(point.x, point.y)
-        }
-
-        fn move_click(x: i32, y: i32) -> Result<(), String> {
-            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as i64;
-            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as i64;
-            let abs_x = ((x as i64) * 65535 / (screen_w - 1)).clamp(0, 65535) as u32;
-            let abs_y = ((y as i64) * 65535 / (screen_h - 1)).clamp(0, 65535) as u32;
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: abs_x as i32,
-                            dy: abs_y as i32,
-                            mouseData: 0,
-                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: abs_x as i32,
-                            dy: abs_y as i32,
-                            mouseData: 0,
-                            dwFlags: MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: abs_x as i32,
-                            dy: abs_y as i32,
-                            mouseData: 0,
-                            dwFlags: MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            unsafe {
-                if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 0 {
-                    return Err("模拟鼠标点击失败".into());
-                }
-            }
-            Ok(())
-        }
-
-        fn wait_for_window(program: &Path, timeout: Duration) -> Result<HWND, String> {
-            let needle = program
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("EasyConnect")
-                .to_ascii_lowercase();
-            let deadline = Instant::now() + timeout;
-            loop {
-                if let Some(hwnd) = find_window_by_title_hint(&needle) {
-                    return Ok(hwnd);
-                }
-                if Instant::now() >= deadline {
-                    return Err("等待客户端登录窗口超时".into());
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-
-        struct EnumState {
-            needle: String,
-            found: HWND,
-        }
-
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let state = &mut *(lparam.0 as *mut EnumState);
-            if !IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let mut buf = [0u16; 512];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            if len <= 0 {
-                return BOOL(1);
-            }
-            let title = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-            if title.contains(&state.needle)
-                || title.contains("easyconnect")
-                || title.contains("atrust")
-                || title.contains("sangfor")
-                || title.contains("深信服")
-            {
-                let mut pid = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid != 0 {
-                    state.found = hwnd;
-                    return BOOL(0);
-                }
-            }
-            BOOL(1)
-        }
-
-        fn find_window_by_title_hint(needle: &str) -> Option<HWND> {
-            let mut state = EnumState {
-                needle: needle.to_string(),
-                found: HWND::default(),
-            };
-            unsafe {
-                let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut _ as isize));
-            }
-            if state.found.is_invalid() {
-                None
-            } else {
-                Some(state.found)
-            }
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum FieldKind {
-            Gateway,
-            Username,
-            Password,
-            Other,
-        }
-
-        unsafe fn element_text(elem: &IUIAutomationElement) -> String {
-            let mut parts = Vec::new();
-            if let Ok(name) = elem.CurrentName() {
-                parts.push(name.to_string());
-            }
-            if let Ok(id) = elem.CurrentAutomationId() {
-                parts.push(id.to_string());
-            }
-            if let Ok(help) = elem.CurrentHelpText() {
-                parts.push(help.to_string());
-            }
-            if let Ok(cls) = elem.CurrentClassName() {
-                parts.push(cls.to_string());
-            }
-            parts.join(" ").to_ascii_lowercase()
-        }
-
-        unsafe fn classify_edit(elem: &IUIAutomationElement) -> FieldKind {
-            let is_password = elem
-                .CurrentIsPassword()
-                .map(|flag| flag.as_bool())
-                .unwrap_or(false);
-            if is_password {
-                return FieldKind::Password;
-            }
-            let text = element_text(elem);
-            if text.contains("密码")
-                || text.contains("password")
-                || text.contains("passwd")
-                || text.contains("pwd")
-            {
-                return FieldKind::Password;
-            }
-            if text.contains("账号")
-                || text.contains("用户")
-                || text.contains("user")
-                || text.contains("account")
-                || text.contains("loginname")
-            {
-                return FieldKind::Username;
-            }
-            if text.contains("地址")
-                || text.contains("网关")
-                || text.contains("服务器")
-                || text.contains("server")
-                || text.contains("gateway")
-                || text.contains("host")
-                || text.contains("url")
-                || text.contains("vpn")
-            {
-                return FieldKind::Gateway;
-            }
-            FieldKind::Other
-        }
-
-        unsafe fn current_value(elem: &IUIAutomationElement) -> String {
-            elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .ok()
-                .and_then(|pattern| pattern.CurrentValue().ok())
-                .map(|value| value.to_string())
-                .unwrap_or_default()
-        }
-
-        unsafe fn try_uia_fill(
-            hwnd: HWND,
-            gateway: &str,
-            username: &str,
-            password: &str,
-        ) -> Result<AutofillResult, String> {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let result = (|| -> Result<AutofillResult, String> {
-                let automation: IUIAutomation =
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|_| "无法初始化 UI Automation")?;
-                let root = automation
-                    .ElementFromHandle(hwnd)
-                    .map_err(|_| "无法读取客户端窗口")?;
-                let true_cond = automation
-                    .CreateTrueCondition()
-                    .map_err(|_| "无法创建 UI 条件")?;
-                let all = root
-                    .FindAll(TreeScope_Descendants, &true_cond)
-                    .map_err(|_| "无法枚举客户端控件")?;
-                let count = all.Length().unwrap_or(0);
-
-                let mut edits: Vec<(FieldKind, IUIAutomationElement)> = Vec::new();
-                let mut login_buttons: Vec<IUIAutomationElement> = Vec::new();
-                for i in 0..count {
-                    let Ok(elem) = all.GetElement(i) else { continue };
-                    let Ok(control) = elem.CurrentControlType() else { continue };
-                    if control == UIA_EditControlTypeId {
-                        edits.push((classify_edit(&elem), elem));
-                    } else if control == UIA_ButtonControlTypeId {
-                        let text = element_text(&elem);
-                        if text.contains("登录")
-                            || text.contains("登 录")
-                            || text.contains("login")
-                            || text.contains("sign in")
-                            || text.contains("connect")
-                        {
-                            login_buttons.push(elem);
+                let label = connection.client.label();
+                let Some((request, (client, gateway))) = request.as_ref().zip(login) else {
+                    launch_gui(&program)?;
+                    let reason = match connection.client {
+                        VpnClient::Atrust | VpnClient::EasyConnect if request.is_none() => {
+                            "未选用绑定账号"
                         }
-                    }
-                }
-                if edits.is_empty() {
-                    return Err("未找到可填写的输入框".into());
-                }
-
-                // Prefer classified fields; fall back by common aTrust order: address, user, password.
-                let mut gateway_elem = edits
-                    .iter()
-                    .find(|(kind, _)| *kind == FieldKind::Gateway)
-                    .map(|(_, elem)| elem);
-                let mut username_elem = edits
-                    .iter()
-                    .find(|(kind, _)| *kind == FieldKind::Username)
-                    .map(|(_, elem)| elem);
-                let mut password_elem = edits
-                    .iter()
-                    .find(|(kind, _)| *kind == FieldKind::Password)
-                    .map(|(_, elem)| elem);
-
-                let plain_edits: Vec<&IUIAutomationElement> = edits
-                    .iter()
-                    .filter(|(kind, _)| *kind != FieldKind::Password)
-                    .map(|(_, elem)| elem)
-                    .collect();
-                if gateway_elem.is_none() && !gateway.is_empty() && plain_edits.len() >= 2 {
-                    gateway_elem = Some(plain_edits[0]);
-                }
-                if username_elem.is_none() {
-                    username_elem = if plain_edits.len() >= 2 {
-                        Some(plain_edits[1])
-                    } else {
-                        plain_edits.first().copied()
+                        VpnClient::Atrust | VpnClient::EasyConnect
+                            if Gateway::parse(&connection.gateway).is_none() =>
+                        {
+                            "未配置有效的 HTTPS 网关"
+                        }
+                        VpnClient::Atrust | VpnClient::EasyConnect => {
+                            "此客户端版本或安装位置不支持安全的自动登录"
+                        }
+                        _ => "请在客户端确认配置和连接状态",
                     };
-                }
-                if password_elem.is_none() {
-                    password_elem = edits
-                        .iter()
-                        .find(|(kind, _)| *kind == FieldKind::Password)
-                        .map(|(_, elem)| elem)
-                        .or_else(|| edits.last().map(|(_, elem)| elem));
-                }
-
-                if let (Some(elem), true) = (gateway_elem, !gateway.is_empty()) {
-                    let existing = current_value(elem);
-                    // 地址已有值时不要反复覆盖，避免抢焦点。
-                    if existing.trim().is_empty() || existing.trim() != gateway.trim() {
-                        set_value(elem, gateway)?;
-                    }
-                }
-                if let Some(elem) = username_elem {
-                    if !username.is_empty() {
-                        set_value(elem, username)?;
-                    }
-                } else if !username.is_empty() {
-                    return Err("未找到账号输入框".into());
-                }
-                if let Some(elem) = password_elem {
-                    if !password.is_empty() {
-                        set_value(elem, password)?;
-                    }
-                } else if !password.is_empty() {
-                    return Err("未找到密码输入框".into());
-                }
-
-                if let Some(button) = login_buttons.first() {
-                    click_button(button)?;
-                    std::thread::sleep(Duration::from_millis(400));
-                    return Ok(AutofillResult::Submitted);
-                }
-                // 找不到登录按钮时，把焦点放到密码框再回车。
-                if let Some(elem) = password_elem {
-                    let _ = elem.SetFocus();
-                }
-                press_enter();
-                std::thread::sleep(Duration::from_millis(300));
-                Ok(AutofillResult::FilledOnly)
-            })();
-            CoUninitialize();
-            result
-        }
-
-        unsafe fn set_value(elem: &IUIAutomationElement, value: &str) -> Result<(), String> {
-            let _ = elem.SetFocus();
-            std::thread::sleep(Duration::from_millis(80));
-            let pattern = elem
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .map_err(|_| "输入框不支持填写")?;
-            pattern
-                .SetValue(&BSTR::from(value))
-                .map_err(|_| "写入输入框失败")?;
-            Ok(())
-        }
-
-        unsafe fn click_button(elem: &IUIAutomationElement) -> Result<(), String> {
-            let _ = elem.SetFocus();
-            if let Ok(pattern) =
-                elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            {
-                pattern.Invoke().map_err(|_| "点击登录按钮失败")?;
-                return Ok(());
-            }
-            Err("登录按钮不可点击".into())
-        }
-
-        fn type_credentials(username: &str, password: &str) -> Result<(), String> {
-            // Fallback for clients that expose no ValuePattern: assume focus is on username.
-            std::thread::sleep(Duration::from_millis(200));
-            if !username.is_empty() {
-                // Ctrl+A then type, so we replace instead of appending into a stale field.
-                tap_vk_with_mod(0x41, 0x11)?; // Ctrl+A
-                type_text(username)?;
-            }
-            tap_vk(0x09)?; // Tab to password
-            if !password.is_empty() {
-                tap_vk_with_mod(0x41, 0x11)?;
-                type_text(password)?;
-            }
-            press_enter();
-            Ok(())
-        }
-
-        fn tap_vk_with_mod(vk: u16, modifier: u16) -> Result<(), String> {
-            send_key(VIRTUAL_KEY(modifier), KEYBD_EVENT_FLAGS(0))?;
-            send_key(VIRTUAL_KEY(vk), KEYBD_EVENT_FLAGS(0))?;
-            send_key(VIRTUAL_KEY(vk), KEYEVENTF_KEYUP)?;
-            send_key(VIRTUAL_KEY(modifier), KEYEVENTF_KEYUP)
-        }
-
-        fn type_text(text: &str) -> Result<(), String> {
-            for ch in text.chars() {
-                tap_unicode(ch)?;
-            }
-            Ok(())
-        }
-
-        fn press_enter() {
-            let _ = tap_vk(0x0D);
-        }
-
-        fn tap_vk(vk: u16) -> Result<(), String> {
-            send_key(VIRTUAL_KEY(vk), KEYBD_EVENT_FLAGS(0))?;
-            send_key(VIRTUAL_KEY(vk), KEYEVENTF_KEYUP)
-        }
-
-        fn tap_unicode(ch: char) -> Result<(), String> {
-            let code = ch as u32;
-            if code > 0xFFFF {
-                return Err("不支持的字符".into());
-            }
-            unsafe {
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: code as u16,
-                                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: code as u16,
-                                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE
-                                    | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-                if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 0 {
-                    return Err("模拟键盘输入失败".into());
-                }
-            }
-            Ok(())
-        }
-
-        fn send_key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> Result<(), String> {
-            unsafe {
-                let mut input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
+                    return Ok(format!("已唤起 {label}。{reason}，请在客户端操作。"));
                 };
-                if SendInput(std::slice::from_mut(&mut input), std::mem::size_of::<INPUT>() as i32)
-                    == 0
-                {
-                    return Err("模拟按键失败".into());
-                }
+                launch_gui_with_args(&program, client.launch_args())?;
+                Ok(
+                    match vpn_native::login(
+                        &client,
+                        &gateway,
+                        || request.current(),
+                        |submit| request.submit(&gateway, submit),
+                    ) {
+                        Ok(message) => message.to_string(),
+                        Err(reason) => format!("{reason}。请在 {label} 中手动登录。"),
+                    },
+                )
             }
-            Ok(())
         }
     }
 
@@ -1461,8 +923,16 @@ mod runtime {
             let mut current = head;
             while !current.is_null() {
                 let adapter = &*current;
-                let desc = adapter.Description.to_string().unwrap_or_default().to_ascii_lowercase();
-                let name = adapter.FriendlyName.to_string().unwrap_or_default().to_ascii_lowercase();
+                let desc = adapter
+                    .Description
+                    .to_string()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let name = adapter
+                    .FriendlyName
+                    .to_string()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 let matched = needles
                     .iter()
                     .any(|needle| desc.contains(needle) || name.contains(needle));

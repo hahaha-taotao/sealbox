@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod native_login;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VpnClient {
@@ -13,6 +15,10 @@ pub enum VpnClient {
 }
 
 impl VpnClient {
+    pub fn supports_native_login(&self) -> bool {
+        matches!(self, Self::Atrust | Self::EasyConnect)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Atrust => "aTrust",
@@ -301,7 +307,12 @@ pub struct ClientStatus {
 
 pub fn candidate_paths(client: &VpnClient) -> &'static [&'static str] {
     match client {
-        VpnClient::Atrust => &["C:\\Program Files\\aTrust\\aTrust.exe", "C:\\Program Files (x86)\\aTrust\\aTrust.exe"],
+        VpnClient::Atrust => &[
+            r"C:\Program Files\Sangfor\aTrust\aTrustTray\aTrustTray.exe",
+            r"C:\Program Files (x86)\Sangfor\aTrust\aTrustTray\aTrustTray.exe",
+            r"C:\Program Files\aTrust\aTrust.exe",
+            r"C:\Program Files (x86)\aTrust\aTrust.exe",
+        ],
         VpnClient::EasyConnect => &[
             "C:\\Program Files\\Sangfor\\SSL\\EasyConnect\\EasyConnect.exe",
             "C:\\Program Files (x86)\\Sangfor\\SSL\\EasyConnect\\EasyConnect.exe",
