@@ -248,16 +248,36 @@ fn load_vpn_credentials(state: &AppState, account_id: &str) -> Result<VpnCredent
     session.require_unlocked().map_err(map_err)?;
     let dek = *session.dek().map_err(map_err)?;
     let vault = session.vault().map_err(map_err)?;
+    let entry_account = vault
+        .list_entries(&ListFilter {
+            kind: Some(EntryKind::Vpn),
+            ..Default::default()
+        })
+        .map_err(map_err)?
+        .into_iter()
+        .find(|entry| entry.id == account_id)
+        .and_then(|entry| entry.account)
+        .unwrap_or_default();
     let payload = vault.get_active_secret(&dek, account_id).map_err(map_err)?;
     match payload {
         crate::vault::SecretPayload::Vpn {
             username,
             password,
             ..
-        } => Ok(VpnCredentials {
-            username: username.unwrap_or_default(),
-            password: zeroize::Zeroizing::new(password),
-        }),
+        } => {
+            let username = username
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(entry_account)
+                .trim()
+                .to_string();
+            if username.is_empty() {
+                return Err("VPN 账号缺少用户名，请在密码库条目里填写账号".into());
+            }
+            Ok(VpnCredentials {
+                username,
+                password: zeroize::Zeroizing::new(password),
+            })
+        }
         _ => Err("所选条目不是 VPN 账号".into()),
     }
 }
@@ -799,9 +819,9 @@ mod runtime {
             COINIT_APARTMENTTHREADED,
         };
         use windows::Win32::UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
-            TreeScope_Descendants, UIA_EditControlTypeId, UIA_NamePropertyId,
-            UIA_ValuePatternId,
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+            UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ValuePatternId,
         };
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -826,7 +846,8 @@ mod runtime {
                 let _ = ShowWindow(target, SW_RESTORE);
                 let _ = SetForegroundWindow(target);
             }
-            std::thread::sleep(Duration::from_millis(400));
+            // aTrust/EasyConnect 登录页是 WebView，窗口出来后控件还要再等一会。
+            std::thread::sleep(Duration::from_secs(2));
 
             // COM UI Automation for edit fields; fall back to typed input if needed.
             let filled = unsafe { try_uia_fill(target, gateway, username, password) };
@@ -904,6 +925,77 @@ mod runtime {
             }
         }
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FieldKind {
+            Gateway,
+            Username,
+            Password,
+            Other,
+        }
+
+        unsafe fn element_text(elem: &IUIAutomationElement) -> String {
+            let mut parts = Vec::new();
+            if let Ok(name) = elem.CurrentName() {
+                parts.push(name.to_string());
+            }
+            if let Ok(id) = elem.CurrentAutomationId() {
+                parts.push(id.to_string());
+            }
+            if let Ok(help) = elem.CurrentHelpText() {
+                parts.push(help.to_string());
+            }
+            if let Ok(cls) = elem.CurrentClassName() {
+                parts.push(cls.to_string());
+            }
+            parts.join(" ").to_ascii_lowercase()
+        }
+
+        unsafe fn classify_edit(elem: &IUIAutomationElement) -> FieldKind {
+            let is_password = elem
+                .CurrentIsPassword()
+                .map(|flag| flag.as_bool())
+                .unwrap_or(false);
+            if is_password {
+                return FieldKind::Password;
+            }
+            let text = element_text(elem);
+            if text.contains("密码")
+                || text.contains("password")
+                || text.contains("passwd")
+                || text.contains("pwd")
+            {
+                return FieldKind::Password;
+            }
+            if text.contains("账号")
+                || text.contains("用户")
+                || text.contains("user")
+                || text.contains("account")
+                || text.contains("loginname")
+            {
+                return FieldKind::Username;
+            }
+            if text.contains("地址")
+                || text.contains("网关")
+                || text.contains("服务器")
+                || text.contains("server")
+                || text.contains("gateway")
+                || text.contains("host")
+                || text.contains("url")
+                || text.contains("vpn")
+            {
+                return FieldKind::Gateway;
+            }
+            FieldKind::Other
+        }
+
+        unsafe fn current_value(elem: &IUIAutomationElement) -> String {
+            elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|pattern| pattern.CurrentValue().ok())
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        }
+
         unsafe fn try_uia_fill(
             hwnd: HWND,
             gateway: &str,
@@ -911,57 +1003,123 @@ mod runtime {
             password: &str,
         ) -> Result<AutofillResult, String> {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|_| "无法初始化 UI Automation")?;
-            let root = automation
-                .ElementFromHandle(hwnd)
-                .map_err(|_| "无法读取客户端窗口")?;
-            let condition = automation
-                .CreatePropertyCondition(UIA_NamePropertyId, &"".into())
-                .ok();
-            let _ = condition;
-            // Collect edit controls under the window.
-            let true_cond = automation
-                .CreateTrueCondition()
-                .map_err(|_| "无法创建 UI 条件")?;
-            let edits = root
-                .FindAll(TreeScope_Descendants, &true_cond)
-                .map_err(|_| "无法枚举客户端控件")?;
-            let count = edits.Length().unwrap_or(0);
-            let mut edit_elems: Vec<IUIAutomationElement> = Vec::new();
-            for i in 0..count {
-                if let Ok(elem) = edits.GetElement(i) {
-                    if elem.CurrentControlType().ok() == Some(UIA_EditControlTypeId) {
-                        edit_elems.push(elem);
+            let result = (|| -> Result<AutofillResult, String> {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|_| "无法初始化 UI Automation")?;
+                let root = automation
+                    .ElementFromHandle(hwnd)
+                    .map_err(|_| "无法读取客户端窗口")?;
+                let true_cond = automation
+                    .CreateTrueCondition()
+                    .map_err(|_| "无法创建 UI 条件")?;
+                let all = root
+                    .FindAll(TreeScope_Descendants, &true_cond)
+                    .map_err(|_| "无法枚举客户端控件")?;
+                let count = all.Length().unwrap_or(0);
+
+                let mut edits: Vec<(FieldKind, IUIAutomationElement)> = Vec::new();
+                let mut login_buttons: Vec<IUIAutomationElement> = Vec::new();
+                for i in 0..count {
+                    let Ok(elem) = all.GetElement(i) else { continue };
+                    let Ok(control) = elem.CurrentControlType() else { continue };
+                    if control == UIA_EditControlTypeId {
+                        edits.push((classify_edit(&elem), elem));
+                    } else if control == UIA_ButtonControlTypeId {
+                        let text = element_text(&elem);
+                        if text.contains("登录")
+                            || text.contains("登 录")
+                            || text.contains("login")
+                            || text.contains("sign in")
+                            || text.contains("connect")
+                        {
+                            login_buttons.push(elem);
+                        }
                     }
                 }
-            }
-            if edit_elems.is_empty() {
-                CoUninitialize();
-                return Err("未找到可填写的输入框".into());
-            }
-
-            let mut fields = edit_elems.into_iter();
-            if !gateway.is_empty() {
-                if let Some(elem) = fields.next() {
-                    set_value(&elem, gateway)?;
+                if edits.is_empty() {
+                    return Err("未找到可填写的输入框".into());
                 }
-            }
-            if let Some(elem) = fields.next() {
-                set_value(&elem, username)?;
-            }
-            if let Some(elem) = fields.next() {
-                set_value(&elem, password)?;
-            }
-            // Try Enter to submit.
-            press_enter();
-            std::thread::sleep(Duration::from_millis(300));
+
+                // Prefer classified fields; fall back by common aTrust order: address, user, password.
+                let mut gateway_elem = edits
+                    .iter()
+                    .find(|(kind, _)| *kind == FieldKind::Gateway)
+                    .map(|(_, elem)| elem);
+                let mut username_elem = edits
+                    .iter()
+                    .find(|(kind, _)| *kind == FieldKind::Username)
+                    .map(|(_, elem)| elem);
+                let mut password_elem = edits
+                    .iter()
+                    .find(|(kind, _)| *kind == FieldKind::Password)
+                    .map(|(_, elem)| elem);
+
+                let plain_edits: Vec<&IUIAutomationElement> = edits
+                    .iter()
+                    .filter(|(kind, _)| *kind != FieldKind::Password)
+                    .map(|(_, elem)| elem)
+                    .collect();
+                if gateway_elem.is_none() && !gateway.is_empty() && plain_edits.len() >= 2 {
+                    gateway_elem = Some(plain_edits[0]);
+                }
+                if username_elem.is_none() {
+                    username_elem = if plain_edits.len() >= 2 {
+                        Some(plain_edits[1])
+                    } else {
+                        plain_edits.first().copied()
+                    };
+                }
+                if password_elem.is_none() {
+                    password_elem = edits
+                        .iter()
+                        .find(|(kind, _)| *kind == FieldKind::Password)
+                        .map(|(_, elem)| elem)
+                        .or_else(|| edits.last().map(|(_, elem)| elem));
+                }
+
+                if let (Some(elem), true) = (gateway_elem, !gateway.is_empty()) {
+                    let existing = current_value(elem);
+                    // 地址已有值时不要反复覆盖，避免抢焦点。
+                    if existing.trim().is_empty() || existing.trim() != gateway.trim() {
+                        set_value(elem, gateway)?;
+                    }
+                }
+                if let Some(elem) = username_elem {
+                    if !username.is_empty() {
+                        set_value(elem, username)?;
+                    }
+                } else if !username.is_empty() {
+                    return Err("未找到账号输入框".into());
+                }
+                if let Some(elem) = password_elem {
+                    if !password.is_empty() {
+                        set_value(elem, password)?;
+                    }
+                } else if !password.is_empty() {
+                    return Err("未找到密码输入框".into());
+                }
+
+                if let Some(button) = login_buttons.first() {
+                    click_button(button)?;
+                    std::thread::sleep(Duration::from_millis(400));
+                    return Ok(AutofillResult::Submitted);
+                }
+                // 找不到登录按钮时，把焦点放到密码框再回车。
+                if let Some(elem) = password_elem {
+                    let _ = elem.SetFocus();
+                }
+                press_enter();
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(AutofillResult::FilledOnly)
+            })();
             CoUninitialize();
-            Ok(AutofillResult::Submitted)
+            result
         }
 
         unsafe fn set_value(elem: &IUIAutomationElement, value: &str) -> Result<(), String> {
+            let _ = elem.SetFocus();
+            std::thread::sleep(Duration::from_millis(80));
             let pattern = elem
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .map_err(|_| "输入框不支持填写")?;
@@ -971,14 +1129,39 @@ mod runtime {
             Ok(())
         }
 
+        unsafe fn click_button(elem: &IUIAutomationElement) -> Result<(), String> {
+            let _ = elem.SetFocus();
+            if let Ok(pattern) =
+                elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                pattern.Invoke().map_err(|_| "点击登录按钮失败")?;
+                return Ok(());
+            }
+            Err("登录按钮不可点击".into())
+        }
+
         fn type_credentials(username: &str, password: &str) -> Result<(), String> {
-            // Tab through common Sangfor layouts: address -> user -> password -> Enter.
+            // Fallback for clients that expose no ValuePattern: assume focus is on username.
             std::thread::sleep(Duration::from_millis(200));
-            type_text(username)?;
-            tap_vk(0x09)?; // Tab
-            type_text(password)?;
+            if !username.is_empty() {
+                // Ctrl+A then type, so we replace instead of appending into a stale field.
+                tap_vk_with_mod(0x41, 0x11)?; // Ctrl+A
+                type_text(username)?;
+            }
+            tap_vk(0x09)?; // Tab to password
+            if !password.is_empty() {
+                tap_vk_with_mod(0x41, 0x11)?;
+                type_text(password)?;
+            }
             press_enter();
             Ok(())
+        }
+
+        fn tap_vk_with_mod(vk: u16, modifier: u16) -> Result<(), String> {
+            send_key(VIRTUAL_KEY(modifier), KEYBD_EVENT_FLAGS(0))?;
+            send_key(VIRTUAL_KEY(vk), KEYBD_EVENT_FLAGS(0))?;
+            send_key(VIRTUAL_KEY(vk), KEYEVENTF_KEYUP)?;
+            send_key(VIRTUAL_KEY(modifier), KEYEVENTF_KEYUP)
         }
 
         fn type_text(text: &str) -> Result<(), String> {
