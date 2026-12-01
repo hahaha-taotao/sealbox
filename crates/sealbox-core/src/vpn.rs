@@ -31,6 +31,9 @@ pub struct VpnConnection {
     pub label: String,
     /// 网关或已导入配置名。不是口令。
     pub gateway: String,
+    /// 用户指定的 Windows 程序。空字符串表示使用默认安装路径。
+    #[serde(default)]
+    pub program: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +261,42 @@ pub enum LaunchPlan {
     Unavailable { reason: String },
 }
 
+/// 空路径表示继续自动检测。非空路径必须是 Windows 上的绝对 `.exe`。
+pub fn normalize_program_path(raw: &str) -> Result<String, String> {
+    let mut path = raw.trim();
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    if path.len() >= 2 {
+        let bytes = path.as_bytes();
+        let quoted = (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'');
+        if quoted {
+            path = path[1..path.len() - 1].trim();
+        }
+    }
+    if path.is_empty() || path.len() > 1024 || path.chars().any(|c| c.is_control()) {
+        return Err("客户端路径无效".into());
+    }
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let unc = path.starts_with(r"\\") && !path.starts_with(r"\\\");
+    if !drive && !unc {
+        return Err("请填写客户端程序的完整路径".into());
+    }
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    let exe = file_name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    if file_name.is_empty() || file_name == "." || !exe {
+        return Err("请选择 .exe 程序".into());
+    }
+    Ok(path.to_string())
+}
+
 pub fn launch_plan(client: &VpnClient, installed_path: Option<&str>, platform_windows: bool) -> LaunchPlan {
     if !platform_windows {
         return LaunchPlan::Unavailable {
@@ -274,7 +313,7 @@ pub fn launch_plan(client: &VpnClient, installed_path: Option<&str>, platform_wi
             program: program.to_string(),
         },
         None => LaunchPlan::Unavailable {
-            reason: format!("未找到已安装的 {}", client.label()),
+            reason: format!("未找到已安装的 {}。可在入口设置中指定客户端程序。", client.label()),
         },
     }
 }
@@ -319,6 +358,7 @@ mod tests {
             client: VpnClient::Atrust,
             label: "办公".into(),
             gateway: "vpn.example".into(),
+            program: String::new(),
         }
     }
 
@@ -389,6 +429,20 @@ mod tests {
         let found = probe_clients(|path| path.ends_with("aTrust.exe"));
         assert!(found.iter().any(|item| item.client == VpnClient::Atrust && item.installed));
         assert!(found.iter().any(|item| item.client == VpnClient::Clash && !item.installed));
+    }
+
+    #[test]
+    fn program_path_accepts_only_absolute_windows_exe() {
+        assert_eq!(normalize_program_path("  ").unwrap(), "");
+        assert_eq!(
+            normalize_program_path(r#""C:\Program Files (x86)\Sangfor\aTrust\aTrustTray\aTrustTray.exe""#).unwrap(),
+            r"C:\Program Files (x86)\Sangfor\aTrust\aTrustTray\aTrustTray.exe"
+        );
+        assert!(normalize_program_path(r"C:\aTrust\aTrustTray.exe").is_ok());
+        assert!(normalize_program_path(r"\\server\share\aTrustTray.exe").is_ok());
+        assert!(normalize_program_path("aTrustTray.exe").is_err());
+        assert!(normalize_program_path(r"C:\aTrust\readme.txt").is_err());
+        assert!(normalize_program_path("C:\\aTrust\\bad\n.exe").is_err());
     }
 
     #[test]

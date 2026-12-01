@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type VpnConnection, type VpnDeskView, type VpnPortal, type VpnWorkbench as Store } from "../../lib/tauri";
+import { withNativeDialog } from "../../lib/native-dialog";
 
 const clients = [
   { id: "atrust", label: "aTrust" },
@@ -74,6 +75,22 @@ function connectionFor(portal?: VpnPortal) {
 function detected(client: VpnConnection["client"]) {
   return view.value?.clients.some((item) => item.client === client && item.installed) ?? false;
 }
+function detectedPath(client: VpnConnection["client"]) {
+  return view.value?.clients.find((item) => item.client === client && item.installed)?.path ?? "";
+}
+function connectionNote(connection: VpnConnection) {
+  if (!view.value?.windows) return "此平台不启动 VPN 客户端。";
+  if (connection.client === "tailscale") return "目前不支持从 Sealbox 发起 Tailscale 连接。";
+  if (connection.program.trim()) return "将启动指定程序，不再自动检测。";
+  const path = detectedPath(connection.client);
+  if (path) return `已检测到：${path}`;
+  return "未在默认安装路径检测到。可手动选择程序，例如 aTrust 的 aTrustTray.exe。";
+}
+const clientMissing = computed(() => {
+  const connection = selectedConnection.value;
+  return !!view.value?.windows && !!connection && connection.client !== "tailscale"
+    && !connection.program.trim() && !detected(connection.client);
+});
 function accountTitle(id: string) {
   return accountMap.value.get(id)?.title ?? `已失效 · ${id.slice(0, 8)}`;
 }
@@ -161,7 +178,7 @@ function editPortal(id: string) {
 function addConnection() {
   if (!draft.value) return;
   const id = crypto.randomUUID();
-  draft.value.connections.push({ id, client: "atrust", label: "", gateway: "" });
+  draft.value.connections.push({ id, client: "atrust", label: "", gateway: "", program: "" });
   editConnectionId.value = id;
 }
 async function addPortal() {
@@ -241,6 +258,21 @@ async function save() {
   }
 }
 
+async function pickProgram(connection: VpnConnection) {
+  try {
+    const picked = await withNativeDialog(async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      return open({
+        multiple: false,
+        title: "选择 VPN 客户端程序",
+        filters: [{ name: "程序", extensions: ["exe"] }],
+      });
+    });
+    if (typeof picked === "string") connection.program = picked;
+  } catch (err) {
+    error.value = `打开文件选择框失败：${String(err)}`;
+  }
+}
 async function startConnection(portal: VpnPortal, accountId: string | null) {
   const started = await api.vpnConnect(portal.connection_id);
   if (disposed || !started.started) {
@@ -410,7 +442,14 @@ async function cancel() {
                 <label class="vpn-field">连接名称<input v-model="editingConnection.label" placeholder="例如：办公 VPN" /></label>
                 <label class="vpn-field">VPN 客户端<select v-model="editingConnection.client"><option v-for="client in clients" :key="client.id" :value="client.id">{{ client.label }}</option></select></label>
                 <label class="vpn-field">网关或配置名（可选）<input v-model="editingConnection.gateway" placeholder="仅作参考，不填写密码" /></label>
-                <p class="vpn-notice">{{ !view.windows ? '此平台不启动 VPN 客户端。' : editingConnection.client === 'tailscale' ? '目前不支持从 Sealbox 发起 Tailscale 连接。' : detected(editingConnection.client) ? '已检测到客户端。请在客户端内选择网关或配置并登录。' : '未在默认安装路径检测到客户端。' }}</p>
+                <label class="vpn-field">客户端程序（可选）
+                  <span class="vpn-path">
+                    <input v-model="editingConnection.program" placeholder="留空则自动检测" spellcheck="false" />
+                    <button class="btn vpn-button" type="button" @click="pickProgram(editingConnection)">浏览</button>
+                    <button v-if="editingConnection.program.trim()" class="btn vpn-button" type="button" @click="editingConnection.program = ''">清除</button>
+                  </span>
+                </label>
+                <p class="vpn-notice">{{ connectionNote(editingConnection) }}</p>
                 <p v-if="connectionInUse" class="vpn-muted">该连接正在被入口使用，请先调整入口绑定。</p>
               </div>
             </section>
@@ -466,7 +505,7 @@ async function cancel() {
               </div>
               <div v-else-if="message" class="vpn-notice vpn-success" role="status">{{ message }}</div>
               <div v-else-if="busy" class="vpn-notice" role="status">正在准备 VPN 连接…</div>
-              <div v-else class="vpn-notice"><strong>等待访问</strong><p>请在 VPN 客户端完成登录，再继续打开目标。</p></div>
+              <div v-else class="vpn-notice" :class="{ 'vpn-warning': clientMissing }"><strong>{{ clientMissing ? '未找到客户端' : '等待访问' }}</strong><p>{{ clientMissing ? '默认安装路径里没有这个程序。打开入口设置，在对应连接里指定客户端程序。' : '请在 VPN 客户端完成登录，再继续打开目标。' }}</p></div>
               <ol class="vpn-steps">
                 <li v-for="(label, index) in steps" :key="label" :class="{ 'vpn-step-done': index < step && !(index === 2 && selected.target_kind === 'app'), 'vpn-step-active': index === step || (step === 3 && index === 2 && selected.target_kind === 'app') }">
                   <span>{{ index < step && !(index === 2 && selected.target_kind === 'app') ? '✓' : index + 1 }}</span>{{ label }}
@@ -561,6 +600,8 @@ async function cancel() {
 .vpn-tabs button[aria-pressed="true"] { background: #eeecff; border-color: #dedbff; color: #5149c9; }
 .vpn-tabs span { margin-left: 3px; font-size: 11px; }
 .vpn-editor { min-width: 0; margin: 0; padding: 0; border: 0; }
+.vpn-path { display: flex; gap: 7px; min-width: 0; }
+.vpn-path input { flex: 1; }
 .vpn-form-row, .vpn-account-options { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 9px; align-items: end; }
 .vpn-account-options { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .vpn-field { display: grid; gap: 5px; font-weight: 550; }

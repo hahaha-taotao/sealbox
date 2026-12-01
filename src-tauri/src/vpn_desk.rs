@@ -2,7 +2,8 @@ use crate::commands::{map_err, AppState};
 use crate::lock::lock_session;
 use crate::vault::{EntryKind, ListFilter};
 use sealbox_core::vpn::{
-    launch_plan, probe_clients, session_may_open, ConnectSession, KnownAccount, VpnWorkbench,
+    launch_plan, normalize_program_path, probe_clients, session_may_open, ConnectSession, KnownAccount,
+    VpnWorkbench,
 };
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +96,13 @@ pub fn vpn_workbench_save(state: State<AppState>, workbench: VpnWorkbench) -> Re
         connection.id = connection.id.trim().to_string();
         connection.label = connection.label.trim().to_string();
         connection.gateway = connection.gateway.trim().to_string();
+        connection.program = normalize_program_path(&connection.program)?;
+        if windows()
+            && !connection.program.is_empty()
+            && !std::path::Path::new(&connection.program).is_file()
+        {
+            return Err(format!("客户端程序不存在：{}", connection.program));
+        }
         if connection.id.is_empty() || connection.label.is_empty() {
             return Err("连接需要名称".into());
         }
@@ -133,12 +141,29 @@ pub fn vpn_connect(state: State<AppState>, connection_id: String) -> Result<VpnC
         .into_iter()
         .find(|item| item.id == connection_id)
         .ok_or("找不到 VPN 连接")?;
-    let installed = probe_clients(|path| std::path::Path::new(path).is_file())
-        .into_iter()
-        .find(|item| item.client == connection.client)
-        .and_then(|item| item.path);
     let id = CONNECT_ID.fetch_add(1, Ordering::SeqCst) + 1;
     CONNECT_CANCELLED.store(false, Ordering::SeqCst);
+    let installed = match normalize_program_path(&connection.program) {
+        Ok(path) if path.is_empty() => probe_clients(|path| std::path::Path::new(path).is_file())
+            .into_iter()
+            .find(|item| item.client == connection.client)
+            .and_then(|item| item.path),
+        Ok(path) if std::path::Path::new(&path).is_file() => Some(path),
+        Ok(path) => {
+            return Ok(VpnConnectResult {
+                session_id: id,
+                started: false,
+                message: format!("配置的客户端程序不存在：{path}"),
+            });
+        }
+        Err(err) => {
+            return Ok(VpnConnectResult {
+                session_id: id,
+                started: false,
+                message: err,
+            });
+        }
+    };
     match launch_plan(&connection.client, installed.as_deref(), windows()) {
         sealbox_core::vpn::LaunchPlan::Unavailable { reason } => Ok(VpnConnectResult {
             session_id: id,

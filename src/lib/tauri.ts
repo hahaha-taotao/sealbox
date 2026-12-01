@@ -5,6 +5,7 @@ export interface VpnConnection {
   client: "atrust" | "easy_connect" | "open_vpn_connect" | "clash" | "tailscale";
   label: string;
   gateway: string;
+  program: string;
 }
 export interface VpnPortal {
   id: string;

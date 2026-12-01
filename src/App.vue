@@ -8,6 +8,7 @@ import { DB_ENGINES } from "./lib/entry-options";
 import CredentialProfileEditor from "./components/CredentialProfileEditor.vue";
 import ProjectWorkbench from "./features/projects/ProjectWorkbench.vue";
 import VpnWorkbench from "./features/vpn/VpnWorkbench.vue";
+import { nativeDialogInFlight, withNativeDialog } from "./lib/native-dialog";
 import { resetProjectFixtures } from "./lib/project-api";
 import { auditDateBounds, createAuditRequestGuard } from "./lib/audit-request";
 import { mailMessageKey, mergeMailInbox, type InboxMessage } from "./lib/mail-inbox.mjs";
@@ -1836,26 +1837,6 @@ const aboutUpdateAction = computed(() => {
 });
 const recent = ref<EntryDto[]>([]);
 const expiring = ref<EntryDto[]>([]);
-
-// 系统文件选择框是应用窗口的子窗口，弹出时会让窗口失焦。那种失焦不是「用户离开了」，
-// 所以开着文件框的时候不按真正的失焦处理，避免底下的详情弹窗被关掉。
-let nativeDialogDepth = 0;
-let nativeDialogClosedAt = 0;
-const NATIVE_DIALOG_GRACE_MS = 400;
-
-async function withNativeDialog<T>(run: () => Promise<T>): Promise<T> {
-  nativeDialogDepth += 1;
-  try {
-    return await run();
-  } finally {
-    nativeDialogDepth -= 1;
-    nativeDialogClosedAt = Date.now();
-  }
-}
-
-function nativeDialogInFlight() {
-  return nativeDialogDepth > 0 || Date.now() - nativeDialogClosedAt < NATIVE_DIALOG_GRACE_MS;
-}
 
 function hideVisibleSecrets() {
   hideSecret();
